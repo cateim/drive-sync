@@ -436,7 +436,7 @@ void dismissBareTitlesOnce(const NotifierPaths &tools, const QString &globalStat
 }
 
 int runNotifyCommand(const QString &serviceResult, const BackendPaths &paths, const NotifierPaths &tools,
-                     const QDateTime &now) {
+                     const QDateTime &now, const std::optional<NotifyIdentityTools> &identity) {
     const QString file = paths.appState + "/notify-run.json";
     const QString stopped = accountCardTitle(tr("Drive stopped syncing"), paths);
     const QString stillStopped = accountCardTitle(tr("Drive is still stopped"), paths);
@@ -453,6 +453,11 @@ int runNotifyCommand(const QString &serviceResult, const BackendPaths &paths, co
     if (serviceResult == "success") {
         reportSolved(tools, file, accountCardTitle(tr("Drive is syncing again"), paths), tr("It had stopped at %1."),
                      {stopped, stillStopped, filters, stillFilters, firstSync, stillFirstSync});
+        // Last, after the cards: the run just proved the token works, and
+        // systemd starts no run of this account until this command ends, so
+        // nothing else touches its rclone.conf while the read refreshes it.
+        if (identity)
+            identityAfterRun(paths, identity->record, identity->identity, now);
         return 0;
     }
     QString kind, stopKey;
@@ -472,11 +477,46 @@ int runNotifyCommand(const QString &serviceResult, const BackendPaths &paths, co
 
 namespace {
 
+// An identity hold (step 5.3): checked again first with the tools main
+// gives (retryIdentity), unless the machine guard's file cannot be read,
+// which holds every run and is no guard that passed. Then its card: at
+// once, every hour while it holds (a change of cause shows at once), and
+// "no longer held" once it goes, kept in <appState>/notify-hold.json under
+// the account's lock. A sign-in still under way shows its own dialog, so
+// it gets no card and the bookkeeping is left as it is. Legacy mode keeps
+// no identity (spec 12: it writes nothing of step 5.3), so it gets neither.
+void watchHold(const BackendPaths &paths, const NotifierPaths &tools, const QDateTime &now, const QString &guardError,
+               const NotifyIdentityTools *identity) {
+    if (!paths.accountsMode || paths.accountRecord.isEmpty() || paths.appState.isEmpty())
+        return;
+    if (identity && guardError.isEmpty())
+        retryIdentity(paths, identity->record, identity->identity, now);
+    const QString file = paths.appState + "/notify-hold.json";
+    const QString held = accountCardTitle(tr("Drive sync is held"), paths);
+    const QString stillHeld = accountCardTitle(tr("Drive sync is still held"), paths);
+    const IdentityHold hold = readIdentityHold(paths.appState, paths.proc, now);
+    if (hold.live)
+        return;
+    if (!hold.present) {
+        reportSolved(tools, file, accountCardTitle(tr("Drive sync is no longer held"), paths),
+                     tr("The hold was noticed at %1."), {held, stillHeld}, &paths);
+        return;
+    }
+    const QString text = hold.cause == "otherAccount"
+        ? tr("The last sign-in returned another Google account than the one this folder syncs with, so nothing "
+             "syncs. Open DriveSync and sign in again with the right account.")
+        : tr("DriveSync could not check which Google account the last sign-in returned, so nothing syncs: %1. It "
+             "checks again every hour; you can also open DriveSync and sign in again.")
+              .arg(hold.reason.left(200));
+    reportProblem(tools, file, held, stillHeld, text, tr("Noticed at %1."), now, "critical", hold.cause, false, &paths);
+}
+
 // One account's watch: its config, the machine guard's file when it cannot
-// be read, its units (timerProblem), then the reminders of its pause and its
-// fix. The bookkeeping is in the account's own state folder.
+// be read, its units (timerProblem), its identity hold, then the reminders
+// of its pause and its fix. The bookkeeping is in the account's own state
+// folder.
 void watchAccount(const BackendPaths &paths, const NotifierPaths &tools, const QDateTime &now,
-                  const QString &guardError) {
+                  const QString &guardError, const NotifyIdentityTools *identity) {
     dismissBareTitlesOnce(tools, paths.globalState());
     QString configError;
     if (loadSyncConfig(paths.config, &configError))
@@ -493,6 +533,7 @@ void watchAccount(const BackendPaths &paths, const NotifierPaths &tools, const Q
     else
         reportSolved(tools, file, accountCardTitle(tr("Drive timer is back"), paths), tr("The problem was noticed at %1."),
                      {noSync, stillNoSync}, &paths);
+    watchHold(paths, tools, now, guardError, identity);
     remindOfPause(paths, tools, now);
     remindOfFix(paths, tools, now);
 }
@@ -586,7 +627,7 @@ void reportConfigGone(const NotifierPaths &tools, const AccountRoots &roots, con
 }  // namespace
 
 int runWatchdogCommand(const AccountRoots &roots, const TakeoverPaths &takeover, const NotifierPaths &tools,
-                       const QDateTime &now) {
+                       const QDateTime &now, const std::optional<NotifyIdentityTools> &identity) {
     // The move to account1 first, or the rollback of one that stopped
     // halfway: what it changes is what the checks below look at. Deferred
     // is no problem; the next round tries again. A move it had to undo gets
@@ -616,7 +657,7 @@ int runWatchdogCommand(const AccountRoots &roots, const TakeoverPaths &takeover,
     const bool moving = moveInProgress(roots.stateRoot);
     if (!moving) {
         for (const BackendPaths &account : set.accounts)
-            watchAccount(account, accountTools, now, guardError);
+            watchAccount(account, accountTools, now, guardError, identity ? &*identity : nullptr);
         // Next to accounts only: with none, an old drive-sync is what a
         // takeover offers to move aside.
         if (set.mode == "accounts" && !set.accounts.isEmpty())

@@ -18,6 +18,7 @@
 
 #include "accounts.h"
 #include "fixstate.h"
+#include "identity.h"
 #include "listingdiff.h"
 #include "machineguard.h"
 #include "pausestate.h"
@@ -197,7 +198,10 @@ namespace {
 QString syncOne(const BackendPaths &paths) {
     if (takeoverLockHeld(paths.globalState(), paths.proc))
         return "a takeover is running; sync when it ends";
-    // run-condition would skip the run anyway: say so instead of "ok".
+    // run-condition would skip the run anyway: say why instead of "ok". The
+    // hold first, as the headline puts it ahead of a fix and a pause.
+    if (const QString held = identityHoldRefusal(paths, QDateTime::currentDateTimeUtc()); !held.isEmpty())
+        return held;
     if (fixPresent(paths.appState))
         return "a fix is under way, and it holds every run until it ends";
     // A pause that ended is cleared by the next run itself, so it does not stop one.
@@ -237,8 +241,10 @@ QString resumeOne(const BackendPaths &paths, bool *stale) {
     const QString file = pauseFilePath(paths.appState);
     if (!clearPause(file))
         return QString("cannot remove %1").arg(file);
-    // The pause is gone; a fix still holds the runs, and its end brings them back.
-    if (fixPresent(paths.appState))
+    // The pause is gone; a fix still holds the runs, and its end brings them
+    // back. An identity hold holds them too, until a sign-in or a retry
+    // resolves it: a run started now would only be skipped.
+    if (fixPresent(paths.appState) || !identityHoldRefusal(paths, QDateTime::currentDateTimeUtc()).isEmpty())
         return QString();
     return startOneRun(paths);
 }
@@ -312,6 +318,12 @@ int runConditionCommand(const BackendPaths &paths, const SyncConfig &config, con
     // The move to account1 renames the config and the state under the
     // units: no run until it ends or rolls back.
     if (moveInProgress(paths.globalState()))
+        return 1;
+    // An identity hold (spec 12, "Identity"): the account's token may belong
+    // to another Google account, or a sign-in may be changing it. Before the
+    // guard, so a guard that fails cannot turn the hold into a failed tick,
+    // and before the pause, whose end the first tick after the hold clears.
+    if (!identityHoldRefusal(paths, now).isEmpty())
         return 1;
     // A fix holds every run from its first step to its end: its own unit
     // runs rclone, and a normal run in between would break the new base.
@@ -468,10 +480,17 @@ QStringList runPlanTakingMark(const SyncConfig &config, const QString &appState,
 int runRunCommand(const BackendPaths &paths, QTextStream &err) {
     QString error;
     const auto config = loadSyncConfig(paths.config, &error);
-    const QString rclone = QStandardPaths::findExecutable("rclone");
+    // A held account reaches nothing of its remote: checked before the mark
+    // that lets deletions through is taken (it stays for the run after the
+    // hold) and before rclone is looked for. run-condition skipped it
+    // already, unless the hold came between the two.
+    const QString held = config ? identityHoldRefusal(paths, QDateTime::currentDateTimeUtc()) : QString();
+    const QString rclone = held.isEmpty() ? QStandardPaths::findExecutable("rclone") : QString();
     QStringList arguments;
     QString note;
-    if (config && rclone.isEmpty())
+    if (!held.isEmpty())
+        error = held;
+    else if (config && rclone.isEmpty())
         error = "rclone was not found";
     else if (config)
         arguments = runPlanTakingMark(*config, paths.appState, rclone, QDateTime::currentDateTimeUtc(), &error, &note);

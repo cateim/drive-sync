@@ -35,6 +35,38 @@ Popup {
         border.color: "#2e2e36"
     }
 
+    // With "again": why the account needs it. A hold (spec 12, step 5.3)
+    // comes with its cause; otherwise Google refused the token.
+    readonly property string introText: {
+        translator.language
+        if (backend.status === "accountHeld" && backend.causeKind === "otherAccount")
+            return qsTr("The last sign-in returned another Google account than the one this folder syncs with, so nothing syncs. Your browser opens Google's sign-in page: sign in with the right account.")
+        if (backend.status === "accountHeld")
+            return qsTr("DriveSync could not check which Google account the last sign-in returned, so nothing syncs until it can: %1. Your browser opens Google's sign-in page, and DriveSync checks the account it returns.").arg(backend.causeDetail)
+        return qsTr("Google no longer accepts DriveSync's sign-in, so nothing syncs. Your browser opens Google's sign-in page; after it, DriveSync starts a run.")
+    }
+    // Why the sign-in failed, or why setup refused: worded by the command's
+    // reason when the account is now held or was busy, else its own text
+    // (from rclone and the command, so never markup).
+    readonly property string answerText: {
+        translator.language
+        switch (setupController.reason) {
+        case "otherAccount":
+            return qsTr("The browser signed in to another Google account than the one this folder syncs with, so DriveSync holds it and nothing syncs. Sign in again with the right account.")
+        case "unchecked": {
+            // The read's reason alone, without the command's English
+            // sentence around it (signin.cpp, kUncheckedRefusal).
+            const prefix = "DriveSync could not check which Google account the sign-in returned: "
+            const detail = setupController.detail
+            return qsTr("DriveSync could not check which Google account the sign-in returned, so nothing syncs until it can: %1. It checks again every hour.")
+                .arg(detail.startsWith(prefix) ? detail.slice(prefix.length) : detail)
+        }
+        case "busy":
+            return qsTr("A run of this account is under way, so DriveSync did not sign in. Sign in again when it ends.")
+        }
+        return setupController.detail
+    }
+
     function openSetup() {
         again = false
         open()
@@ -122,7 +154,7 @@ Popup {
                 if (dialog.phase === "signingIn")
                     return qsTr("Waiting for the browser. Finish the sign-in there, or cancel it here.")
                 if (dialog.again)
-                    return qsTr("Google no longer accepts DriveSync's sign-in, so nothing syncs. Your browser opens Google's sign-in page; after it, DriveSync starts a run.")
+                    return dialog.introText
                 return qsTr("Your browser opens Google's sign-in page for DriveSync. Google gives the access to rclone, which keeps it in its own config; DriveSync never sees your password.")
             }
         }
@@ -147,12 +179,11 @@ Popup {
             font.pixelSize: 12
             color: theme.accent
         }
-        // Why the sign-in failed, or why setup refused: from rclone and the
-        // command, so never markup.
+        // Why the sign-in failed, or why setup refused (answerText).
         Label {
             Layout.fillWidth: true
             visible: setupController.detail !== "" && (dialog.phase === "failed" || dialog.phase === "signedIn")
-            text: setupController.detail
+            text: dialog.answerText
             textFormat: Text.PlainText
             wrapMode: Text.WordWrap
             color: "#ffb74d"

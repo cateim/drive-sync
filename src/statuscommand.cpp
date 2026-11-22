@@ -62,8 +62,8 @@ int countConflicts(const BackendPaths &paths, const QDateTime &now) {
 }
 
 // What one account's own files say: the log, the folder, the conflict
-// count, the pause, the fix and its config. systemd is asked for every
-// account at once by gatherAccounts.
+// count, the pause, the fix, the identity hold and its config. systemd is
+// asked for every account at once by gatherAccounts.
 SnapshotSources readAccountFiles(const BackendPaths &paths, const QDateTime &now) {
     SnapshotSources src;
     src.now = now;
@@ -86,6 +86,7 @@ SnapshotSources readAccountFiles(const BackendPaths &paths, const QDateTime &now
         src.fixPresent = fixPresent(paths.appState);
         if (src.fixPresent)
             src.fix = readFix(paths.appState);
+        src.hold = readIdentityHold(paths.appState, paths.proc, now);
     }
     return src;
 }
@@ -277,6 +278,8 @@ QString usageText() {
            "       drive-sync pause [--minutes N | --until-tomorrow] [--json]\n"
            "       drive-sync resume [--json]\n"
            "       drive-sync signin [--abandon] [--json]\n"
+           "       drive-sync signin --new --own-client [--json]    (the client on stdin)\n"
+           "       drive-sync signin --abandon --account <id> [--json]\n"
            "       drive-sync setup --folder <path> [--skip <cloud folder>]... [--json]\n"
            "       drive-sync folders [--remote <remote:>] [--json] [[--] <cloud folder>]\n"
            "       drive-sync settings [--interval N | --max-delete N | --folder <path> | --filters <file> |\n"
@@ -285,9 +288,10 @@ QString usageText() {
            "       drive-sync fix --start | --confirm | --answers <file.json> | --cancel | --retry [--json]\n"
            "       drive-sync deletes --list | --allow <count> [--json]\n"
            "       drive-sync accounts [--migrate] [--json]\n"
+           "       drive-sync identity [--json]\n"
            "       drive-sync run-condition | run | notify | watchdog | fix-run    (for the units)\n"
            "       drive-sync --help\n"
-           "Every command but setup, takeover, watchdog and accounts takes --account <id> (account1...) as its first\n"
-           "two arguments. Without it, status, sync, pause and resume act on every account, and the others on\n"
-           "the only one.\n";
+           "Every command but setup, takeover, watchdog, accounts and signin --new takes --account <id> (account1...)\n"
+           "as its first two arguments. Without it, status, sync, pause and resume act on every account, and the\n"
+           "others on the only one.\n";
 }

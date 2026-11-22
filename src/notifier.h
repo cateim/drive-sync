@@ -4,9 +4,12 @@
 #include <QLocale>
 #include <QString>
 #include <QStringList>
+#include <optional>
 
+#include "accountrecord.h"
 #include "accounts.h"
 #include "backend.h"
+#include "identity.h"
 #include "syncconfig.h"
 #include "takeover.h"
 
@@ -57,25 +60,42 @@ QStringList accountCardBareTitles();
 // path is empty or the mark exists.
 void dismissBareTitlesOnce(const NotifierPaths &tools, const QString &globalState);
 
+// The tools of the account's first identity read after a run that worked
+// (identityAfterRun): main gives rclone and this build's client, with the
+// default budgets (15 s for each config dump, 40 s for the listing, so
+// notify stays inside the unit's 90 s TimeoutStopSec).
+struct NotifyIdentityTools {
+    RecordTools record;
+    IdentityTools identity;
+};
+
 // "drive-sync notify", the ExecStopPost of drive-sync.service, with systemd's
 // $SERVICE_RESULT. Always returns 0: a notification that cannot be shown
-// must not turn a good run into a failed unit.
+// must not turn a good run into a failed unit. After a success, and last,
+// it reads the account's identity when given its tools (none: no read, as
+// in the tests of the cards alone).
 int runNotifyCommand(const QString &serviceResult, const BackendPaths &paths, const NotifierPaths &tools,
-                     const QDateTime &now);
+                     const QDateTime &now, const std::optional<NotifyIdentityTools> &identity = std::nullopt);
 
 // "drive-sync watchdog", from drive-sync-watchdog.timer every hour. First
 // the move to account1 (accountmove.h), with the rollback of one that
 // stopped halfway; then, once for the machine, the runOnlyWhen guard, which
 // silences it when it says no; then each account the resolver lists: a
 // config that cannot be read or units that keep every run from happening (a
-// card every hour, kept in the account's notify-watchdog.json), and the
-// reminders of a pause with no end and of a fix that waits. While the
-// move's journal exists no account is checked. Last, the cards about every
-// account, kept in <stateRoot>/notify-accounts.json: an ignored old config
-// and a stuck move (every hour), and an old drive-sync next to accounts
-// (one card per list of what was found, through takeover's tools).
+// card every hour, kept in the account's notify-watchdog.json), an identity
+// hold (step 5.3: with identity's tools, retryIdentity first, unless the
+// machine guard's file cannot be read; then the hold's card at once, every
+// hour while it holds and "no longer held" when it goes, kept in the
+// account's notify-hold.json, in accounts mode only), and the reminders of
+// a pause with no end and of a fix that waits. While the move's journal
+// exists no account is checked. Last, the cards about every account, kept
+// in <stateRoot>/notify-accounts.json: an ignored old config and a stuck
+// move (every hour), and an old drive-sync next to accounts (one card per
+// list of what was found, through takeover's tools). Without identity's
+// tools (the tests of the other cards) no hold is checked again, but its
+// card still follows it.
 int runWatchdogCommand(const AccountRoots &roots, const TakeoverPaths &takeover, const NotifierPaths &tools,
-                       const QDateTime &now);
+                       const QDateTime &now, const std::optional<NotifyIdentityTools> &identity = std::nullopt);
 
 // A fix that waits for the user (stopped false) or stopped: the card the unit
 // sends at once, and the watchdog repeats every hour.

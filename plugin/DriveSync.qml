@@ -340,7 +340,7 @@ Panel {
             visible: text !== ""
             width: parent.width
             text: sync.actionError !== "" ? sync.actionError
-                : !root.several && (root.syncState === "failing" || root.status.status === "fixFailed") ? root.causeText : ""
+                : !root.several && (root.syncState === "failing" || root.status.status === "fixFailed" || root.status.status === "accountHeld") ? root.causeText : ""
             color: root.urgent
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall
@@ -398,7 +398,7 @@ Panel {
                 required property int index
                 readonly property var account: modelData
                 readonly property string accountState: Model.barState(account)
-                readonly property bool failing: accountState === "failing" || account.status === "fixFailed"
+                readonly property bool failing: accountState === "failing" || account.status === "fixFailed" || account.status === "accountHeld"
 
                 width: parent ? parent.width : 0
                 spacing: Style.spacing.labelGap

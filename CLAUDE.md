@@ -77,9 +77,11 @@ bin/test                builds and runs build/tests/drive-sync-tests offscreen
 bin/install             bin/build, then makepkg -fsi with BUILDDIR/PKGDEST under build/
 bin/harness             builds tools/harness into build/harness and runs it with the given options
 src/accountlist.{h,cpp}  the window's accounts: one Backend per account the resolver lists (or the view with no account), the selection, in-place adoption with one; QML's "backend" is current()
-src/accounts.{h,cpp}    the one resolver: legacy or accounts mode, every account's BackendPaths (paths and unit names), notices, labels; --account and chooseAccounts (which accounts a command acts on)
+src/accounts.{h,cpp}    the one resolver: legacy or accounts mode, every account's BackendPaths (paths and unit names), notices, labels; --account and chooseAccounts (which accounts a command acts on); accountRcloneConfigPath and isUnfinishedAdd (an account signin --new made, with no config.json yet)
 src/accountmove.{h,cpp}  the move of the single config to account1: plannedMoves, moveBlocker, moveToAccounts with its journal and rollback; `drive-sync accounts [--migrate]`
-src/main.cpp            commands run headless (status, sync, pause, resume, takeover, fix, deletes, signin, setup, settings, folders, accounts, and run-condition, run, notify, watchdog, fix-run for the units); otherwise the window
+src/accountrecord.{h,cpp}  the account record (accounts/<id>/account.json, accounts mode only, never a client or token): read, write, classifyRemote (shipped only for a remote named drive-sync with the shipped client, else other; own only from signin --new), ensureAccountRecord (config dump with the account's --config, written under AccountWriteLock, an existing record never replaced); dumpRcloneSections and rcloneConfigFile, shared with the identity read
+src/identity.{h,cpp}    the account's Google identity: readDriveRootId (the section's checks, then the My Drive root id from rclone's -vv line, stderr in memory only, never printed), parseRootFolderId; the identity hold (<appState>/identity-hold.json: read, write, clear), kSignInTimeoutMs; identityHoldRefusal, the refusal of every command a hold holds; IdentityLock (<appState>/identity.lock; only a sign-in again waits for it, kSignInIdentityLockWaitMs); identityUnsupportedReason (a section with no identity); scrubbedOfSecrets (the client, the section's own client and tokens out of rclone's words); identityAfterRun, the first read after a run (<appState>/identity-read.json); identityStatus and identityLine for `drive-sync accounts`; retryIdentity, a held account checked again (the watchdog, the window, `drive-sync identity`), and runIdentityCommand
+src/main.cpp            commands run headless (status, sync, pause, resume, takeover, fix, deletes, signin, setup, settings, folders, accounts, identity, and run-condition, run, notify, watchdog, fix-run for the units); otherwise the window
 src/synclog.{h,cpp}     pure parser of the rclone bisync log into SyncRun records
 src/snapshot.{h,cpp}    buildSnapshot(): the one place the state is decided; tone; the JSON contract
 src/backend.{h,cpp}     the window's state: log watch, systemctl calls, conflict scan, headline rules (summarize); follows the resolver (setResolver), starts the move (startMove)
@@ -90,15 +92,16 @@ src/syncconfig.{h,cpp}  the config a takeover writes; rclone arguments; filtersU
 src/pausestate.{h,cpp}  the pause mark (<appState>/paused.json) and "next 08:00"
 src/controlcommands.{h,cpp}  sync, pause, resume, run-condition, run (execs rclone); runProcess
 src/fixstate.{h,cpp}    the fix's state machine in <appState>/fix.json (steps, questions)
-src/fixcommand.{h,cpp}  `drive-sync fix` and `fix-run` (the account's fix unit, drive-sync-fix@<id>.service): dry run, base run, questions, final run
+src/fixcommand.{h,cpp}  `drive-sync fix` and `fix-run` (the account's fix unit, drive-sync-fix@<id>.service): dry run, base run, questions, final run; unitState and unitBusy (a unit at work), which signin uses too
 src/listingdiff.{h,cpp}  reads bisync's .lst listings (Go %q names) and compares both sides, as drive-sync.sh did
 src/machineguard.{h,cpp}  the runOnlyWhen check of the machine: the config's in legacy mode, machine.json in accounts mode
 src/blockeddeletes.{h,cpp}  a max-delete stop: its deletions from the log, the one-run mark (allow-deletes.json), the raised guard, `drive-sync deletes`
 src/legacymigration.{h,cpp}  moves the SyncWatch and drivesync folders to the drive-sync names (state to drive-sync-app); first thing main() does
-src/notifier.{h,cpp}    notify (ExecStopPost) and watchdog: the port of drive-sync-aviso
+src/notifier.{h,cpp}    notify (ExecStopPost) and watchdog: the port of drive-sync-aviso; the watchdog also checks a held account again and cards the hold (watchHold, <appState>/notify-hold.json)
 src/takeover.{h,cpp}    detect, apply with rollback, undo; `drive-sync takeover`; checkPackagedUnits and foreignDropIns (packaged units and template instances, by Id); findOldDriveSync (an old drive-sync next to accounts)
 src/oauthclient.{h,cpp}  shippedOAuthClient(): the Google client, compiled in only from the git-ignored src/oauthclient.local.h (template: src/oauthclient.local.h.example)
-src/signin.{h,cpp}      `drive-sync signin [--abandon]`: rclone's browser flow creates the drive-sync remote, or refreshes the config's remote
+src/signin.{h,cpp}      `drive-sync signin [--abandon]`: rclone's browser flow creates the drive-sync remote, or refreshes the config's remote; in accounts mode with the identity check (signInAgainChecked); `signin --new --own-client` (signInNew, the first account with the user's own client) and `signin --abandon --account <id>` (an unfinished add)
+src/ownclient.{h,cpp}   the user's own Google client: parseOwnClient (stdin, the two fields or Google's file, checked strictly, 64 KiB at most), writeOwnClientConfig (the account's rclone.conf, 0600 from its first byte), makePrivateFolder (0700)
 src/signin-page.{html,qrc}  the page rclone shows after Google (a Go html/template with @MARKER@ text slots), compiled in with the logo; signInPage() fills it
 src/firstsetup.{h,cpp}  `drive-sync setup --folder`: refusals, default filters, the new user's config, startFix, then the timers
 src/setupcontroller.{h,cpp}  the window's side of signin and setup; Cancel sends SIGTERM to the signin child alone
@@ -124,7 +127,7 @@ src/ControlsRow.qml     sync now (S), pause (P), resume (U), open folder (O); Se
 src/PauseMenu.qml       the three pause lengths (1, 2, 3)
 src/TakeoverBanner.qml  offer to take over (T), or what blocks it; TakeoverDialog.qml confirms
 src/SetupBanner.qml     offer first setup (T) when there is no drive-sync at all
-src/SetupDialog.qml     sign in, the folder, the cloud folders, start; with "again", only the sign-in (I)
+src/SetupDialog.qml     sign in, the folder, the cloud folders, start; with "again", only the sign-in (I), worded for a held account and by the answer's reason
 src/SettingsDialog.qml  Settings (,): General, Cloud folders and Filters pages (Ctrl+1/2/3), Ctrl+S saves the page shown
 src/FolderTreeView.qml  the tree with ticks, over folderTree or localTree; takes its own keys (arrows, J K, Space, Left, Right) while it has the focus
 src/FiltersEditor.qml   what does not sync: groups, the local tree, rules by name, advanced and import; Settings' Filters page and setup's step 4 (Ctrl+E)
@@ -150,19 +153,23 @@ assets/images/          README pictures: window-*.png from bin/harness over a ma
 
 ```sh
 bin/build            # about 30 s from clean
-bin/test             # 421 cases, about 38 s (fourteen run real rclone on temp folders)
+bin/test             # 526 cases, about 58 s (sixteen run real rclone on temp folders, three of them on port 53682; one reads its binary)
 bin/install          # needs sudo (pacman -U); run it in a real terminal
 bin/harness --scenario running --clock "h:mm AP" --out build/shot.png   # the window offscreen, made-up data; options atop tools/harness/harness.cpp
 makepkg -f           # from pkgbuild/, with BUILDDIR and PKGDEST set as in bin/install, to check packaging without sudo
 build/drive-sync status --json --all   # the state as the bar sees it, every account, version 3 (0.13 s with a fresh conflict cache)
-build/drive-sync status --account account1 --json   # one account; --account <id> comes first, on every command but setup, takeover, watchdog, accounts
+build/drive-sync status --account account1 --json   # one account; --account <id> comes first, on every command but setup, takeover, watchdog, accounts and signin --new
 drive-sync open --account account2   # the window on that account (an id not listed: exit 1, chooseAccounts' message); the bar's rows run it
-(cd plugin && node --test tests/*.test.mjs)   # bar widget, 51 cases; the glob is required on Node 22
+(cd plugin && node --test tests/*.test.mjs)   # bar widget, 52 cases; the glob is required on Node 22
 build/drive-sync takeover --check              # read-only: what a takeover would move, or what blocks it
 drive-sync accounts [--json]                   # read-only: mode, accounts, and whether the move to account1 can go (installed binary only; --migrate moves)
+drive-sync signin --new --own-client --json < client_secret.json   # the first account with the user's own client (stdin: Google's file or {"clientId", "clientSecret"}); only in a scratch HOME before 5.4
+drive-sync signin --abandon --account account1  # removes the unfinished add signin --new left (account.json, its rclone.conf), never an account with a config.json
+drive-sync identity [--account <id>] [--json]  # a held account checked again (rclone, then the hold lifted or kept); with no hold, only what is stored (installed binary only)
 bin/harness --scenario setup-offer --keys o --out build/shot.png   # first setup; also setup-signing-in, setup-folder, signin-needed
 bin/harness --managed --keys ",w^2w>w" --out build/shot.png   # Settings, Cloud folders page; ^3 Filters, ~X types an X
 bin/harness --scenario two-accounts --keys "]" --out build/shot.png   # the selector, account2 shown; [ the previous, --select <id> before the keys
+bin/harness --scenario account-held --hold unchecked --keys I --out build/shot.png   # a held account (--hold otherAccount by default) and its sign-in dialog; --signin otherAccount|unchecked|busy answers at once (keys Irw)
 omarchy plugin validate plugin                # needs the folder path, not the plugin id
 ```
 
@@ -200,7 +207,8 @@ then) and the `tone` (`ok`, `busy`, `warning`, `error`), and calls `Backend::sum
 headline, most urgent first:
 `unavailable` (systemctl failed), `configError` (an account whose config
 does not load, detail the loader's reason; never for a missing config, which a
-takeover undone leaves), `notLoaded`, `fixing`, `fixWaiting`, `fixFailed`,
+takeover undone leaves), `notLoaded`, `accountHeld` (an identity hold,
+below), `fixing`, `fixWaiting`, `fixFailed`,
 `running`, `resync`, `paused`, `noLog`,
 `failed`, `interrupted`, `skipped` (ExecCondition: emergency home; `causeKind`
 `oldDriveSync` when an old drive-sync holds the account), `timerOff`,
@@ -227,14 +235,24 @@ panel); the watchdog sends one card per new list, kept in
 `~/.local/state/drive-sync-app/notify-accounts.json`. DriveSync never stops
 or edits the old units.
 
-The watchdog (`runWatchdogCommand(roots, takeover, notifier, now)`,
-`drive-sync-watchdog.timer`, hourly) runs `moveToAccounts` first (the move,
-or the rollback of an orphan journal), then resolves, then runs the machine
-guard once (silent when it says no). With no journal it watches each
-account (`watchAccount`: config error, an unreadable `machine.json`, or
-`timerProblem` over the account's own units; the pause and fix reminders),
-each with its `notify-watchdog.json` in the account's state folder, written
-and removed under `AccountWriteLock`. While `migration.json` exists (a live
+The watchdog (`runWatchdogCommand(roots, takeover, notifier, now,
+identity)`, `drive-sync-watchdog.timer`, hourly) runs `moveToAccounts`
+first (the move, or the rollback of an orphan journal), then resolves, then
+runs the machine guard once (silent when it says no). With no journal it
+watches each account (`watchAccount`: config error, an unreadable
+`machine.json`, or `timerProblem` over the account's own units; the
+identity hold, `watchHold`; the pause and fix reminders), each with its
+`notify-watchdog.json` in the account's state folder, written and removed
+under `AccountWriteLock`. `watchHold` (step 5.3, accounts mode only) first
+checks a held account again (`retryIdentity`, with the tools `main` gives;
+none in the tests of the other cards, and none while `machine.json` cannot
+be read), then sends the hold's card from what the hold is afterwards:
+"Drive sync is held" at once (critical; the `key` is the cause, so a change
+of cause shows at once), "Drive sync is still held" hourly, "Drive sync is
+no longer held" once it goes, kept in the account's `notify-hold.json`; a
+live sign-in's hold sends nothing and leaves that file alone. Legacy mode
+gets neither (it writes nothing of 5.3, and the move would not carry
+`notify-hold.json`). While `migration.json` exists (a live
 move, or one stuck) it checks no account and writes no account file: a
 "timer off" card would be wrong, and a file at the old place would make the
 rollback stuck. Cards about every account live in `notify-accounts.json`
@@ -259,7 +277,8 @@ Since 5.2 every per-account card, and every title a close names, is
 `<title> (<label>)` (`accountCardTitle`, through `tr("%1 (%2)")`: the
 account's label, else its folder's base name): the first card, the
 reminder, the recovery, the timer, the pause and fix reminders, the fix's
-cards and the unconfirmed deletions. The cards about every account (an old
+cards, the unconfirmed deletions and the hold's three (never among the 14
+bare titles, since 5.1 never showed them). The cards about every account (an old
 drive-sync, the move stuck or undone, a stale config, the config gone) keep
 their bare titles. The 14 bare 5.1 titles (`accountCardBareTitles`) are
 dismissed once, before the first labelled card, and only while the resolver
@@ -355,6 +374,157 @@ account it shows (`Backend.accountId`) right after the command word.
 - A pause is a mark file, not a stopped timer: `run-condition` skips each tick
   while it holds and clears it at the first tick after its end, so "paused"
   lasts until a run really starts and survives a reboot.
+- An identity hold is a mark file too (step 5.3, `src/identity.cpp`):
+  `<appState>/identity-hold.json`, `{"version": 1, "cause", "since"}` (Unix
+  seconds), plus `pid` and `previous` (`{"cause", "reason"}`, the hold it
+  replaced, absent when none) for `pending`, and `reason` for `unchecked`.
+  Causes: `pending` (a sign-in again is under way), `otherAccount` (the
+  browser returned another Google account) and `unchecked` (DriveSync could
+  not tell). `readIdentityHold` takes a `pending` hold as live only while
+  `<proc>/<pid>/cmdline` is `drive-sync signin` (argv[0]'s exact base name,
+  then argv[1]; the old app names never count) and its `since` is no more
+  than the sign-in timeout plus 2 minutes old (`kSignInTimeoutMs`, which
+  `SignInTools` uses, plus `kPendingHoldGraceSeconds`; a `since` ahead of
+  now or missing is not live); otherwise it reads as `unchecked`, "the
+  sign-in stopped before DriveSync could check the account". A file that
+  does not read (not JSON, another version, an unknown cause, an
+  `unchecked` with no reason, a `previous` that does not read, a folder or
+  a dangling link in its place) holds too, `unchecked` with "<file> cannot
+  be read: <why>", as a pause that does not read still pauses. No reader
+  writes or removes it; `writeIdentityHold` refuses a hold it would not read
+  back as written and takes no lock, since its callers hold
+  `AccountWriteLock` (which refuses during the move; the move carries the
+  file, `stateEntries`). Any hold makes `canSyncNow` false, a live one
+  included; one that is not live is the headline `accountHeld` (error tone,
+  `causeKind` `otherAccount` with no detail, or `unchecked` with its reason),
+  right after `notLoaded` and before the fix states, while a live one keeps
+  whatever headline it finds (the window's dialog shows the sign-in). The
+  window reads it with its other state files, covered by the watch on its
+  state folder, after it takes the time it decides by; `status` in
+  `readAccountFiles`. `accountHeld` is a new value of `status`, so both
+  JSON versions keep their keys.
+  What a hold holds is everything that reaches the remote, live `pending`
+  included (`identityHoldRefusal`: one sentence per cause, "a sign-in is
+  under way" for a live one; any mode, as the headline reads it).
+  `run-condition` skips (1) right after the move's check, before the fix,
+  the old drive-sync, the machine guard (never asked) and the pause (one
+  that ended stays for the first tick after the hold). `run` refuses
+  before it takes `allow-deletes.json` or looks for rclone, through its
+  usual refusal (stderr and a CRITICAL log line). `sync` refuses after the
+  takeover check, ahead of a fix and a pause. `resume` clears the pause and
+  starts no run, as during a fix. `startFix` refuses after the takeover
+  check, so `fix --start`, the Settings changes that need a resync
+  (`--folder`, `--filters`, `--skip`) and setup's fix write nothing; the
+  interval and the guard still save, and `fix --cancel`, `--confirm`,
+  `--retry` and `--answers` are not held. `fix-run` checks it before every
+  step, after the machine guard, and stops the fix as `failed` with the
+  refusal before any rclone call. `folders` refuses after its usage check,
+  `deletes --allow` under its `AccountWriteLock`, before the mark. `pause`,
+  `status`, `accounts`, `deletes --list`, `signin` and `identity` are never
+  held (`signinIsNotHeld` checks which source files call the refusal, and
+  `identityIsNotHeld` that `identity` checks every hold but a live one); in
+  accounts mode `signin` writes and resolves the hold itself (below), and
+  `identity` checks it again (the retries, below).
+- Signing in again in accounts mode checks the identity (step 5.3, Task 7,
+  `signInAgainChecked` in `src/signin.cpp`, for paths with a record path);
+  legacy mode keeps 5.2's flow (the refresh, then `checkToken`) and writes
+  no record, hold or lock file. After the refusals every sign-in makes (a
+  fix at work, the takeover lock, the guard), in order: a first look at the
+  service and the fix unit (`unitState`/`unitBusy`; busy refuses with
+  `{"reason": "busy"}` before any rclone call, and a systemctl that fails
+  refuses too); the section, from `config dump` with the account's
+  `--config`: one with no identity (`identityUnsupportedReason`: missing,
+  not Drive, `root_folder_id`, a non-empty `team_drive`) is refused with
+  its reason before anything is held, written or locked; `identity.lock`,
+  waited for up to `identityLockWaitMs` (60 s, then "DriveSync is checking
+  this account; try again in a minute"; a SIGTERM while it waits ends the
+  command with nothing written); the signal handler from there, so a
+  SIGTERM stops rclone alone; `ensureAccountRecord`, and a record that
+  names another remote or rclone.conf than the config refuses; under
+  `AccountWriteLock` the hold file's bytes are kept in memory and `pending`
+  is written with this pid and the old hold as `previous` (a `pending`
+  found there is a sign-in that stopped: `unchecked`); the units again,
+  since a run started before the hold could still refresh the token (busy
+  puts the old bytes back); the token, read in memory from a dump; rclone's
+  flow; the token again. The token compared in memory decides: unchanged
+  with the flow cancelled, failed or stopped, the old bytes go back
+  byte for byte (or the file goes when there was none) and the flow's error
+  is answered, scrubbed of the shipped client and of the section's own
+  client and tokens (`scrubbedOfSecrets`). Otherwise (the token changed, the
+  dump after the flow does not read, or the flow ended well) the read
+  decides under `AccountWriteLock`: no stored id stores it, the same id
+  lifts the hold, another holds `otherAccount` ("the browser signed in to
+  another Google account than the one this folder syncs with; sign in again
+  with that account"), no answer holds `unchecked` with the read's reason
+  ("DriveSync could not check which Google account the sign-in returned:
+  <reason>"); `{"reason"}` names the cause. The read's listing is the
+  token's check: no separate `lsjson`. A write that fails leaves `pending`,
+  which reads as `unchecked` once the command is gone, as a SIGKILL leaves
+  it; only a check of the account lifts it (a sign-in, or a retry). Every
+  rclone call carries the account's `--config` and no other flag of the
+  config; `create` and `abandon` (first setup, no config) pass none.
+- A held account is checked again (step 5.3, Task 8, `retryIdentity` in
+  `src/identity.cpp`): by the watchdog every hour after the machine guard
+  passes (`watchHold`, above), by the window once when a `Backend` starts
+  on a held account (`retryHeldIdentity`: one `drive-sync identity
+  --account <id> --json` child, unparented, no timeout and its output to
+  `/dev/null` like `startMove`'s, since a check killed halfway frees
+  `identity.lock` while its rclone may still refresh the token; never for a
+  live sign-in's hold or in legacy mode), and by `drive-sync identity`. In
+  order: no hold reports what is stored (no rclone call, no file, not even
+  `identity.lock`); a live `pending` skips; legacy mode skips (it keeps no
+  identity); the move's journal skips; `identity.lock` without waiting (held
+  skips at once); the hold read again under it, its bytes kept; the service
+  and the fix unit (`unitState`/`unitBusy`, one look, since the hold keeps
+  every run and fix step from starting; busy or a systemctl that fails
+  skips); a config that does not load skips; `ensureAccountRecord`, and a record that names another remote or
+  rclone.conf than the config skips; `readDriveRootId` with the `--config`
+  pair alone. It settles under `AccountWriteLock`, only while the hold file
+  still has the bytes read under the lock (a hold written or lifted
+  meanwhile wins: "the hold changed while DriveSync checked the account"),
+  as a sign-in does (no stored id stores it and lifts the hold, `stored`;
+  the same id lifts it, `matched`; another holds `otherAccount`), except
+  that a read with no answer keeps an `otherAccount` hold byte for byte
+  (a failed check says nothing about the token) and holds anything else as
+  `unchecked` with the read's reason, and that a hold it rewrites keeps the
+  `since` it had (a file that did not read has none: now); a hold that
+  already says the outcome keeps its bytes. `drive-sync identity [--json]`
+  (`runIdentityCommand`, one account) asks the machine's `runOnlyWhen`
+  first when there is a hold to check (the watchdog asks it once for the
+  machine instead), prints `{"ok", "error", "identity", "held"}` (the
+  outcome; whether the account is held afterwards; error why it still is,
+  or the usage; ok when error is empty) or one line (`identityLine`, the
+  text `drive-sync accounts` prints, or why it is still held on stderr),
+  exits 0 when ok, and never prints the id.
+- The account record and its first read (step 5.3, Task 6). The record
+  (`<configRoot>/accounts/<id>/account.json`, accounts mode only, never in
+  legacy mode or for paths built by hand) is written lazily, and
+  `account1`'s first comes from `drive-sync notify` after a run whose
+  `SERVICE_RESULT` is `success` (`identityAfterRun`, last in
+  `runNotifyCommand`, only when `main` hands it `NotifyIdentityTools`):
+  the service's `ExecStopPost`, so systemd starts no run of the account
+  until it ends (a start asked meanwhile, by hand or by the timer, merges
+  into the running job and is dropped; checked 2026-11-21), and the run
+  just proved the token works. It does nothing while a fix, any identity
+  hold (a live sign-in's included), `migration.json` or the takeover lock
+  exists, or while another identity operation holds
+  `<appState>/identity.lock` (taken without waiting, before the
+  `AccountWriteLock`, never after); a record that holds a root id ends it
+  with no rclone call. Otherwise, when the last try is at least an hour old
+  (`kIdentityReadRetrySeconds`; a try ahead of now or one that does not
+  read is due at once): `ensureAccountRecord`, then `readDriveRootId` on
+  the config's remote with its `--config` alone (never the bisync flags),
+  then under `AccountWriteLock` the id into the record's empty field (the
+  try file removed) or `<appState>/identity-read.json`, `{"version": 1,
+  "tried", "error"}`. A record that names another remote or rclone.conf
+  than the config stores nothing. A failed read is "not stored yet":
+  never a hold, never a card. The budget inside `notify`: 15 s for each
+  config dump (the record's and the read's) and 40 s for the listing, 70 s
+  at worst, inside the unit's 90 s (no `TimeoutStopSec`, systemd's
+  default). `drive-sync accounts` adds to each account's line `identity
+  stored`, `identity not stored yet (<error>, tried <yyyy/MM/dd HH:mm>)` or
+  `identity not read yet` (legacy mode always the last), and to its JSON
+  `identity` (`stored` or `missing`) and `identityError`; never the id.
 - `runOnlyWhen` guards the machine, not an account (`src/machineguard.cpp`).
   Legacy mode reads the config's; accounts mode, and the view with no
   account (setup, a first sign-in), read `~/.config/drive-sync/machine.json`,
@@ -393,7 +563,12 @@ account it shows (`Backend.accountId`) right after the command word.
   names of the old units it reads.
 - Every writer of `fix.json` (the `fix` command, `fix-run`, the watchdog's
   reminder) takes `FixLock` (an flock on `fix.lock`) around its read and
-  write, never across a long step. The fix and the takeover find the bisync
+  write, never across a long step. Its blocking flock goes on waiting
+  after `EINTR`: signin's SIGTERM handler has no `SA_RESTART` (it must
+  interrupt the wait for rclone), and giving up would leave `held()` false,
+  which writers take for a lock file that cannot be opened and go on
+  through (`locksSurviveASignalWhileTheyWait`; `IdentityLock` already
+  retried, and the takeover lock refuses). The fix and the takeover find the bisync
   listings by `bisyncSessionName(remote, local)`, the name rclone gives them
   (checked against rclone 1.75.2), never "the only pair in the work dir".
 - The writers of an account's state that run outside a unit (`fix`,
@@ -442,7 +617,13 @@ account it shows (`Backend.accountId`) right after the command word.
   managed) as current while the layout lists no account and no journal
   exists: an account that appears while setup waits on the lock sends it
   round again (75), where it refuses. The cancel leaves the state folder
-  (it holds `fix.lock` and the dry run's log).
+  (it holds `fix.lock`, `identity.lock` and the dry run's log), but since
+  step 5.3 removes what a sign in again may have left on the account
+  meanwhile: `account.json` (only at the path the resolver computes for
+  the id), `identity-hold.json`, `identity-read.json` and
+  `notify-hold.json`, the record before the folders so they can go; a hold
+  left there would refuse the next setup. A live `pending` hold (a sign-in
+  under way) refuses the cancel first, touching nothing.
 - A run `--max-delete` stopped is `causeKind` `maxDelete` (spec 5b). Its
   deletions come from its own log lines (`blockedDeletes`, only when it is
   the newest run), so the headline, the card and `D` count both sides.
@@ -624,7 +805,54 @@ account it shows (`Backend.accountId`) right after the command word.
   `src/oauthclient.local.h` is git-ignored and filled by the maintainer by
   hand; `drive-sync.pro` and the test project define `HAVE_LOCAL_OAUTH` only
   when it exists, and qmake must run again after it appears (`bin/build`
-  does).
+  does). The build prints nothing when it is missing, and since step 5.3
+  such a build must never be installed: the first `notify` after a success
+  writes `account1`'s record with `client` `other` and `madeByDriveSync`
+  false (no shipped client to compare with), and a record that exists is
+  never classified again (`ensureAccountRecord`). That matters only for a
+  remote named `drive-sync` (first setup's): any other name, a takeover's
+  `gdrive` with the shipped client included, is `other` whatever the build
+  carries (review fix 1).
+- **A new account signs in with the user's own client** (step 5.3, Task 9;
+  Google blocks the shipped one for anyone but its project's owner).
+  `signin --new --own-client` reads it from stdin only
+  (`SignInTools::readStdin`, fd 0 in `defaults()`, at most 64 KiB + 1
+  bytes; more is refused unparsed), as `{"clientId", "clientSecret"}` or
+  Google's downloaded file (`installed`; `web` is refused), checked whole
+  (`QRegularExpression::anchoredPattern`: a `$` alone lets a final line
+  break through, which would end the INI line). In order: the refusals
+  (legacy mode, writing nothing; the move's journal; any account listed:
+  5.3 makes `account1` only; the takeover lock; `machine.json`'s guard;
+  then the client); the signal handler; under the takeover lock the id,
+  the new account's `identity.lock` (held to the end, so a second `--new`
+  or an `--abandon` refuses; it makes the state folder, which a failure
+  leaves, as first setup's cancel does) and `AccountWriteLock`; the config
+  folder, which may be missing, empty or an unfinished add (removed, never
+  reused: a working token would add whichever Google account it held) and
+  holds nothing else, else refused naming the file; `accounts/` made, the
+  account's folder made 0700 (`makePrivateFolder`); `account.json`
+  (`madeByDriveSync`, `client` `own`, `remote` `drive-sync-account1`,
+  `rcloneConfig` its file); `rclone.conf` with `type`, `client_id`,
+  `client_secret`, `scope` and no token (`writeOwnClientConfig`, `NewOnly`
+  with owner read and write: 0600 from its first byte, so no moment exists
+  when others can read the secret). Then `{"account": "account1"}` (text:
+  `account account1`), rclone's flow on that section (`config update
+  drive-sync-account1 config_refresh_token true`, the page, `--config` the
+  account's file; no client in argv, stderr scrubbed of the own client),
+  `readDriveRootId` (its listing is the token's check) and the id stored
+  under `AccountWriteLock`. Any failure, a SIGTERM included, removes the add
+  under that lock by the computed paths (`accountRcloneConfigPath`, the
+  record path) and its folder when empty, never `accounts/` (an empty one
+  removed beside a stale `config.json` would flip the machine to legacy
+  mode) and never a path a record names, so never the shared rclone.conf.
+  rclone rewrites the file through a new inode and keeps its mode (0600
+  stays 0600; checked 2026-11-21). A successful `--new` leaves an
+  unfinished add (`isUnfinishedAdd`: a record DriveSync made, no
+  `config.json`), which the resolver does not list; 5.4's setup takes it
+  from there, and first setup in 5.3 does not know it (an open question of
+  Task 9). Not verified, read from `watchConfig`: once such an account has
+  its `config.json` (5.4), the window watches that folder, so every token
+  write rclone makes beside it fires the config watch.
 - **The page after Google is DriveSync's, through rclone** (tried with
   rclone 1.75.2 on 2026-11-20). `config create` and `config update ...
   config_refresh_token true` both take `config_template_file <file>`, and
@@ -646,11 +874,55 @@ account it shows (`Backend.accountId`) right after the command word.
   double brace, even inside an HTML comment) crashes rclone when the browser
   comes back. The real-rclone tests set `RCLONE_DRIVE_TOKEN_URL` to a closed
   local port (create honours it too), so no test reaches Google.
+- **The My Drive root id comes from one rclone `-vv` line** (tried with
+  rclone 1.75.2 on 2026-11-21). `lsjson --stat` has no `ID`,
+  `root_folder_id` is never written to the config, and `backend query`
+  answers only when the root has children; `rclone -vv lsjson <name>:
+  --max-depth 1 --dirs-only --low-level-retries 1` (plus the account's
+  `--config`) logs `DEBUG : Google drive root '': 'root_folder_id = <id>' -
+  save this in the config to speed up startup` from Drive's `files/root`,
+  on a non-empty and an empty My Drive alike. `readDriveRootId`
+  (`src/identity.cpp`) dumps the section first (a remote that is missing,
+  not Google Drive, or sets `root_folder_id` or a non-empty `team_drive` is
+  `unsupported`, with no listing; the empty `team_drive` rclone writes after
+  a sign-in is fine), then lists with stdout dropped, stderr in memory only
+  and `RCLONE_DUMP`, the log file, format and level variables and
+  `JOURNAL_STREAM` out of the inherited environment (rclone logs to the
+  journal, and nothing to stderr, when that variable names its own
+  stderr). Only that line after rclone's date and time
+  counts, with an id of 8 to 128 characters from `[A-Za-z0-9_-]`; two
+  different ids, or any id on a run that did not end with 0, are no answer.
+  A failure is a fixed text or `rclone failed: ` with the last CRITICAL or
+  ERROR line (offline rclone writes only a CRITICAL one), its date and level
+  dropped, the tools' client and the section's own client and tokens
+  replaced first, control characters made spaces, each quoted or bare
+  `http(s)://` address shortened to `<host>` (`<url>` with none), rclone's
+  `rclone config reconnect` advice dropped (oauthutil's "maybe token
+  expired? - try refreshing with ..." whole, any other `: ` part that names
+  the command), then, past 200 characters, cut to `...` and its last 197:
+  rclone wraps each error around the one below, so the cause comes last.
+  Offline that keeps `dial tcp ...: connect: connection refused`, which
+  the old cut of the 295-character line dropped. No `-vv` line and no id is ever
+  printed. `rcloneBinaryHoldsTheRootIdLine` pins the format string in the
+  installed binary, so an rclone that rewords it fails `bin/test` instead of
+  holding every account. Offline, the default ten low-level retries take
+  about 99 s, past the read's 40 s; one takes about 5 s. Never `--dump
+  headers` or `--dump bodies`: they print the bearer token.
 - **Every test reaches rclone in a sandbox.** `initTestCase` points
   `RCLONE_CONFIG` at a temp file and puts a fake `xdg-open` first on `PATH`
   for the whole binary. An rclone `alias` remote names bisync's listings after
   its target, not after the alias, so the end-to-end tests point
   `config.remote` at a local folder instead.
+- **The real-rclone sign-in cases need port 53682 free**
+  (`signinServesTheTranslatedPage`, `signinPageEscapesWhatGoogleSends`,
+  `signinNewRealRcloneSignsAWrittenSection`). rclone's browser flow listens
+  there and exits at once when another process holds it, which used to
+  fail a case with an empty page. Each now binds the port first as Go does
+  (`SO_REUSEADDR`, so a TIME_WAIT left by an earlier case is no holder),
+  waits up to 5 s for it, and fails with "port 53682 is in use by another
+  process" (`waitForRclonePort`, `rclonePortCheckSeesABusyPort`); it never
+  skips. A sign-in left open in DriveSync's window, or another rclone
+  sign-in, holds it: `ss -ltnp 'sport = :53682'` names the process.
 - **Cancelling a sign-in signals one pid.** `xdg-open` runs
   `omarchy-launch-browser`, and the browser can stay in rclone's process
   group, so a SIGTERM to the group would close it. `SetupController` sends
@@ -717,7 +989,8 @@ account it shows (`Backend.accountId`) right after the command word.
   `backend` moved to `current()` on `selectedChanged`) over made-up roots
   in its temp folder (`config/`, `app/`, `units/`, the fake paths as the
   base, `home` the temp folder it exports as `HOME`): an account the roots
-  hold wins (`config-error`, `stale-config`, `move-stuck`, `two-accounts`),
+  hold wins (`config-error`, `stale-config`, `move-stuck`, `two-accounts`,
+  `account-held`, whose hold it writes in account1's state folder first),
   and with none the fake paths stand in, so the older scenarios (a managed
   drive-sync with no config file) look as they did. `--select <id>` selects
   that account after the load and the first wait, through the same swap a
@@ -727,7 +1000,11 @@ account it shows (`Backend.accountId`) right after the command word.
   only in the real window. Its fake `drive-sync` logs each call as
   made, then drops `--account <id>` after the command before it answers;
   its `settings --json` answer is the same made-up folder for every
-  account.
+  account, and its `identity` answer checks nothing (`skipped`, still
+  held), so a held scenario keeps its hold. With `--real` the paths'
+  `self` is the harness binary itself, so the identity check a `Backend`
+  starts on a held account (like every key's command there) runs the
+  harness, never drive-sync.
   It calls `startMove()` once, as `main` does, and the fake `drive-sync` answers
   `accounts --migrate --json` (`stuck` for `move-stuck`, else
   `notNeeded`); never with `--real`, where `self` would move this machine.
@@ -765,9 +1042,13 @@ account it shows (`Backend.accountId`) right after the command word.
   `resume` act on every account (their `--json` keeps `ok` and `error`, the
   first account's that failed, and adds `accounts`; `resume` with several
   leaves an account that is not paused alone); `fix`, `deletes`,
-  `settings`, `folders` and `signin` act on the only one. What the units call
-  (`run-condition`, `run`, `notify`, `fix-run`) takes no `--account` in
-  legacy mode and needs one in accounts mode, the mode checked before the
+  `settings`, `folders`, `signin` and `identity` act on the only one;
+  `signin --new` takes no `--account` and always gets `noAccountPaths`
+  (`chooseAccounts` reads the command's arguments for it), and `signin
+  --abandon --account <id>` gets an unfinished add's paths and refuses a
+  listed account, legacy mode's included. What
+  the units call (`run-condition`, `run`, `notify`, `fix-run`) takes no
+  `--account` in legacy mode and needs one in accounts mode, the mode checked before the
   id: legacy mode lists `account1` too, and an instance must never run the
   account the plain units run. One exception keeps the pre-5.1 rule: a
   plain `run-condition` with no account at all and `singleConfigGone`
@@ -778,8 +1059,9 @@ account it shows (`Backend.accountId`) right after the command word.
   pause, resume, fix, deletes), `SettingsController` (built when queued, so
   a queued change and the read after it keep their account; its `account`
   is set when Settings opens, and a read of another account fills nothing),
-  `FolderTree` in Settings and `SetupController::signIn(account)` for a
-  sign-in again (no `signin --abandon` after cancelling one). The view with
+  `FolderTree` in Settings, `SetupController::signIn(account)` for a
+  sign-in again (no `signin --abandon` after cancelling one) and the
+  identity check a `Backend` starts on a held account. The view with
   no account (empty id) passes none, and `accounts --migrate`, `takeover`,
   `setup`, and the first setup's `signin`, `signin --abandon` and
   `folders --remote drive-sync:` never carry one.
@@ -968,7 +1250,16 @@ Local only: `bin/install` installs the package with pacman, which puts
 place, so it shows up in the Omarchy launcher. The DIY repository records it in
 `docs/omarchy.md` (packages built from a local repository). Bump `pkgver` in
 `pkgbuild/PKGBUILD` and `app.setApplicationVersion` in `src/main.cpp`
-together, after closing the changelog.
+(both calls) together, after closing the changelog.
+
+**Versions** (decided 2026-11-21). Until then everything sat in
+`[Unreleased]` at `0.1.0`. The first version closes when step 5.5
+(disconnecting an account) is done, and only then is it pushed and tagged; from that one on, every set of
+fixes or improvements that reaches `master` closes a version. Numbers are
+CalVer `YYYY.M.R` (the `calver-bump` skill), the first one
+`2026.11.1` if it closes in November (pacman orders it above `0.1.0`). Each
+version gets an annotated tag `vYYYY.M.R`, pushed with the commit that
+closes it.
 
 The first install of step 5.1 moves the maintainer's single drive-sync to
 `account1` (the watchdog, the window at start, or `drive-sync accounts

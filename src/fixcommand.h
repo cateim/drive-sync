@@ -63,6 +63,13 @@ QString startFix(const BackendPaths &paths, const std::function<QString()> &appl
 // The config's flags that say how to reach the remote (--config and the
 // --drive-* ones, with their values), for rclone calls on single paths.
 QStringList remoteFlags(const QStringList &flags);
+// The unit's ActiveState through paths' systemctl ("show -p ActiveState
+// --value"); empty, with *error set, when systemctl fails.
+QString unitState(const BackendPaths &paths, const QString &unit, QString *error);
+// A unit at work: active, activating, deactivating (a service whose
+// ExecStopPost, notify, still runs) or reloading. The fix waits for the
+// service on it, and a sign-in again refuses on it.
+bool unitBusy(const QString &state);
 // --retry: from a failed step, or one the unit left halfway; starts the
 // unit. Call it holding the FixLock. The error, or empty.
 QString retryFix(const BackendPaths &paths, const FixState &state);

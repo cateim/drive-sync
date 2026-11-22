@@ -19,6 +19,7 @@
 #include "accounts.h"
 #include "controlcommands.h"
 #include "fixstate.h"
+#include "identity.h"
 #include "listingdiff.h"
 #include "machineguard.h"
 #include "snapshot.h"
@@ -131,6 +132,8 @@ constexpr int kServicePollSeconds = 5;
 // rclone's exit code for "file not found".
 constexpr int kRcloneNotFound = 4;
 
+}  // namespace
+
 QString unitState(const BackendPaths &paths, const QString &unit, QString *error) {
     QByteArray output;
     if (!runProcess(paths.systemctl, {"--user", "show", "-p", "ActiveState", "--value", unit}, kSystemctlTimeoutMs,
@@ -142,6 +145,8 @@ QString unitState(const BackendPaths &paths, const QString &unit, QString *error
 bool unitBusy(const QString &state) {
     return state == "active" || state == "activating" || state == "deactivating" || state == "reloading";
 }
+
+namespace {
 
 // The settings-change mark (fixstate.h), when there is one.
 std::optional<QJsonObject> readSettingsMark(const QString &appState) {
@@ -277,6 +282,10 @@ QString startFix(const BackendPaths &paths, const std::function<QString()> &appl
         return "a fix is already under way; open DriveSync to follow it";
     if (takeoverLockHeld(paths.globalState(), paths.proc))
         return "a takeover is running; fix when it ends";
+    // Every step reaches the remote, and fix-run would stop at the first one:
+    // nothing is written, so neither is a Settings change that needs a fix.
+    if (const QString held = identityHoldRefusal(paths, QDateTime::currentDateTimeUtc()); !held.isEmpty())
+        return held;
     QString error;
     const auto config = loadSyncConfig(paths.config, &error);
     if (!config)
@@ -332,12 +341,29 @@ QString takeAnswers(const QString &file, FixState *state) {
     return QString();
 }
 
+// The identity a sign in again may have left on the account while its first
+// setup waited: the record (at the path the resolver computes for the id,
+// never one read from a file), the hold, the first read's try and the
+// hold's card bookkeeping. The account goes with the setup, and a hold left
+// in the state folder the next setup reuses would refuse that setup.
+// identity.lock stays with the folder, as fix.lock does: it carries no data.
+void removeSetupIdentity(const BackendPaths &paths) {
+    if (!paths.configRoot.isEmpty() && !paths.id.isEmpty()
+        && paths.accountRecord == paths.configRoot + "/accounts/" + paths.id + "/account.json")
+        QFile::remove(paths.accountRecord);
+    QFile::remove(identityHoldPath(paths.appState));
+    QFile::remove(identityReadPath(paths.appState));
+    QFile::remove(paths.appState + "/notify-hold.json");
+}
+
 // The fix "drive-sync setup" started, cancelled before any base was built
 // for this config (no listings, no filters .md5): the setup is undone, so
 // the window offers it again and another folder can be picked. Only what
 // the setup's mark lists goes: its config, its filters and the folders it
-// made while they are empty. The timers go off first, so no tick finds a
-// config half gone.
+// made while they are empty, and the identity a sign in again left on the
+// account meanwhile. The timers go off first, so no tick finds a config
+// half gone. A sign-in still under way refuses it first, touching nothing:
+// it settles its hold on this account when it ends.
 QString undoFirstSetup(const BackendPaths &paths) {
     QFile file(firstSetupMarkPath(paths.appState));
     if (!file.open(QIODevice::ReadOnly))
@@ -352,11 +378,19 @@ QString undoFirstSetup(const BackendPaths &paths) {
                                    .first.isEmpty();
     if (baseBuilt)
         return QString();
+    if (readIdentityHold(paths.appState, paths.proc, QDateTime::currentDateTimeUtc()).live)
+        return "a sign-in of this account is under way; cancel the fix when it ends";
     QString error;
     if (!runProcess(paths.systemctl,
                     {"--user", "disable", "--now", paths.timerUnit, "drive-sync-watchdog.timer"},
                     kSystemctlTimeoutMs, nullptr, &error))
         return QString("could not turn off %1 and drive-sync-watchdog.timer: %2").arg(paths.timerUnit, error);
+    // Before the config: a stop between the two then leaves the account
+    // listed, with its fix and the mark, so the next cancel undoes it again;
+    // the other way round it would leave a hold on an account nobody lists.
+    // And before the folders, since the record sits in the config folder,
+    // which rmdir only takes once it is empty.
+    removeSetupIdentity(paths);
     QFile::remove(paths.config);
     if (const QString filters = mark.value("filters").toString(); filters == config->filtersFile)
         QFile::remove(filters);
@@ -681,6 +715,11 @@ int runFixUnit(const BackendPaths &paths, const SyncConfig &config, const FixToo
         // Checked before every step: a reboot can change the home in between.
         if (error.isEmpty())
             error = machineGuardRefusal(paths, config);
+        // So is the identity hold, before the step's first rclone call: a
+        // sign-in let in while the fix waited for the user may hold the
+        // account by the time the user confirms.
+        if (error.isEmpty())
+            error = identityHoldRefusal(paths, QDateTime::currentDateTimeUtc());
         if (error.isEmpty()) {
             if (step == "preparing")
                 error = prepareStep(paths, &current, tools, &state);

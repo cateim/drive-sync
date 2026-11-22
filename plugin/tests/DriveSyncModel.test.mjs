@@ -17,7 +17,7 @@ vm.runInNewContext(source.replace(/^\.pragma library\s*$/m, ""), model)
 
 const STATUSES = ["ok", "running", "resync", "paused", "failed", "interrupted", "skipped", "timerOff",
                   "stale", "noDrive", "noRuns", "noLog", "notLoaded", "unavailable", "conflicts",
-                  "fixing", "fixWaiting", "fixFailed", "configError"]
+                  "fixing", "fixWaiting", "fixFailed", "configError", "accountHeld"]
 
 // What `drive-sync status --json` prints with drive-sync in sync (contract version 2).
 const HEALTHY = {
@@ -112,13 +112,13 @@ test("barState maps every status", () => {
     ok: "ok", running: "syncing", resync: "resync", paused: "paused", failed: "failing",
     interrupted: "warning", skipped: "warning", stale: "warning", noRuns: "warning", conflicts: "warning",
     timerOff: "timerOff", noDrive: "broken", noLog: "broken", notLoaded: "broken", unavailable: "broken",
-    fixing: "resync", fixWaiting: "warning", fixFailed: "broken", configError: "broken"
+    fixing: "resync", fixWaiting: "warning", fixFailed: "broken", configError: "broken", accountHeld: "broken"
   }
   const tones = {
     ok: "ok", running: "busy", resync: "busy", paused: "warning", failed: "error", interrupted: "warning",
     skipped: "warning", stale: "warning", noRuns: "warning", conflicts: "warning", timerOff: "error",
     noDrive: "error", noLog: "error", notLoaded: "error", unavailable: "error",
-    fixing: "busy", fixWaiting: "warning", fixFailed: "error", configError: "error"
+    fixing: "busy", fixWaiting: "warning", fixFailed: "error", configError: "error", accountHeld: "error"
   }
   for (const status of STATUSES) {
     assert.equal(model.barState(shown({ status, tone: tones[status] })), expected[status], status)
@@ -372,6 +372,26 @@ test("configError is a status the bar knows", () => {
     // The JSON names no unit, so the headline cannot either.
     assert.doesNotMatch(catalog["status.notLoaded"], /drive-sync\.service/, lang)
   }
+})
+
+test("accountHeld is a status the bar knows", () => {
+  for (const causeKind of ["otherAccount", "unchecked"]) {
+    const held = shown({ status: "accountHeld", tone: "error", causeKind, canSyncNow: false })
+    assert.equal(held.status, "accountHeld", causeKind)
+    assert.equal(held.causeKind, causeKind)
+    assert.equal(model.barState(held), "broken", causeKind)
+    assert.equal(model.canSyncNow(held), false, causeKind)
+  }
+  for (const lang of ["en", "pt-BR"]) {
+    const catalog = JSON.parse(readFileSync(new URL(`../i18n/${lang}.json`, import.meta.url), "utf8"))
+    assert.ok("status.accountHeld" in catalog, lang)
+    // Disconnecting comes in 5.5, and no key is named in a sentence.
+    assert.doesNotMatch(catalog["status.accountHeld"], /disconnect|desconect|press|pressione/i, lang)
+  }
+  // The panel says why the account is held, with one account and with several.
+  const qml = readFileSync(new URL("../DriveSync.qml", import.meta.url), "utf8")
+  assert.match(qml, /root\.status\.status === "fixFailed" \|\| root\.status\.status === "accountHeld"/)
+  assert.match(qml, /account\.status === "fixFailed" \|\| account\.status === "accountHeld"/)
 })
 
 test("the new causes have a text in both languages", () => {

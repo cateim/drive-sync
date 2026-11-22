@@ -16,6 +16,7 @@
 #include "controlcommands.h"
 #include "fixcommand.h"
 #include "fixstate.h"
+#include "identity.h"
 #include "listingdiff.h"
 #include "pausestate.h"
 #include "snapshot.h"
@@ -278,6 +279,11 @@ QString allowDeletes(const BackendPaths &paths, const std::optional<BlockedDelet
         return lock.refusal();
     if ((*stale = lock.stale()))
         return QString();
+    // Under the lock, which a sign-in again takes to write its hold: the run
+    // let through would reach the remote with a token that may be another
+    // Google account's, and a held fix would stop at once.
+    if (const QString held = identityHoldRefusal(paths, now); !held.isEmpty())
+        return held;
     const bool fixing = fixPresent(paths.appState);
     const FixState fix = fixing ? readFix(paths.appState) : FixState();
     // Only a fix whose final step failed with the guard stop still the

@@ -10,6 +10,7 @@
 #include <QVariantMap>
 
 #include "fixstate.h"
+#include "identity.h"
 #include "pausestate.h"
 #include "synclog.h"
 
@@ -64,6 +65,12 @@ struct SyncInputs {
     int intervalSeconds = 15 * 60;  // the timer's interval: "late" is three of them
     QStringList oldDriveSync;       // an old drive-sync found next to accounts (findOldDriveSync)
     bool oldDriveSyncHold = false;  // and it syncs this account's folder: run-condition skips
+    // The identity hold (identity.h), empty when there is none: its cause as
+    // readIdentityHold gives it, the unchecked reason, and whether it is a
+    // sign-in still running (which keeps the headline).
+    QString heldCause;
+    QString heldReason;
+    bool holdLive = false;
 };
 
 struct SyncSummary {
@@ -96,6 +103,7 @@ struct SnapshotSources {
     QStringList oldDriveSync;         // an old drive-sync found next to accounts, empty in legacy mode
     bool oldDriveSyncHold = false;    // and it syncs this account's folder
     bool moving = false;              // migration.json exists: run-condition skips every tick
+    IdentityHold hold{};              // readIdentityHold: no run reaches the remote while present
 };
 
 struct Snapshot {

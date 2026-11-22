@@ -115,6 +115,7 @@ Backend::Backend(const BackendPaths &paths, QObject *parent) : QObject(parent), 
         connect(this, signal, this, &Backend::deletesHeldChanged);
 
     refresh();
+    retryHeldIdentity();
 }
 
 Backend::~Backend() {
@@ -380,18 +381,20 @@ void Backend::recompute() {
     src.oldDriveSync = m_oldDriveSync;
     src.oldDriveSyncHold = m_oldDriveSyncHold;
     src.moving = moveInProgress(m_paths.globalState());
+    // UTC: comparing local times makes Qt look the zone up every time (see
+    // toTime in synclog.cpp), and the parsed times carry a fixed offset.
+    // Before the state files: a sign-in's hold is live only for so long.
+    src.now = QDateTime::currentDateTimeUtc();
     if (!m_paths.appState.isEmpty()) {
         src.pause = readPause(pauseFilePath(m_paths.appState));
         src.fixPresent = fixPresent(m_paths.appState);
         if (src.fixPresent)
             src.fix = readFix(m_paths.appState);
+        src.hold = readIdentityHold(m_paths.appState, m_paths.proc, src.now);
     }
     src.fixUnitActive = fixUnitBusy(m_fixUnit);
     src.fixUnitResult = m_fixUnit.value("Result");
     updateFix(src.fix);
-    // UTC: comparing local times makes Qt look the zone up every time (see
-    // toTime in synclog.cpp), and the parsed times carry a fixed offset.
-    src.now = QDateTime::currentDateTimeUtc();
     const Snapshot snapshot = buildSnapshot(src);
 
     // While a run is going the poll is quicker, so the end shows up soon.
@@ -411,7 +414,7 @@ void Backend::recompute() {
 }
 
 // The headline, most urgent first. Statuses: "unavailable", "configError", "notLoaded",
-// "fixing", "fixWaiting", "fixFailed", "running", "resync", "paused", "noLog", "failed", "interrupted", "skipped",
+// "accountHeld", "fixing", "fixWaiting", "fixFailed", "running", "resync", "paused", "noLog", "failed", "interrupted", "skipped",
 // "timerOff", "stale", "noDrive", "noRuns", "conflicts", "ok". Warnings carry what the
 // headline leaves out: "timerOff", "timerDisabled", "conflicts", "oldDriveSync".
 SyncSummary Backend::summarize(const SyncInputs &in) {
@@ -435,6 +438,16 @@ SyncSummary Backend::summarize(const SyncInputs &in) {
     } else if (in.serviceLoad != "loaded") {
         s.status = "notLoaded";
         s.causeDetail = in.serviceLoad;
+    } else if (!in.heldCause.isEmpty() && !in.holdLive) {
+        // The account's token may reach another Google account's Drive, or
+        // DriveSync could not tell: nothing of it may reach the remote, a fix
+        // included, so this outranks whatever a run would show. A sign-in
+        // still running keeps the headline (its dialog shows it); a cause
+        // this does not know holds as unchecked.
+        s.status = "accountHeld";
+        s.causeKind = in.heldCause == "otherAccount" ? QString("otherAccount") : QString("unchecked");
+        if (s.causeKind == "unchecked")
+            s.causeDetail = in.heldReason;
     } else if (!in.fixStep.isEmpty()) {
         // A fix holds every run, and its base run writes to the log like one.
         if (in.fixStep == "failed" || in.fixInterrupted) {
@@ -671,6 +684,34 @@ void Backend::startMove() {
             process->deleteLater();
     });
     process->start(m_paths.self, {"accounts", "--migrate", "--json"});
+}
+
+void Backend::retryHeldIdentity() {
+    if (m_paths.self.isEmpty() || m_paths.id.isEmpty() || !m_paths.accountsMode || m_paths.accountRecord.isEmpty()
+        || m_paths.appState.isEmpty())
+        return;
+    const IdentityHold hold = readIdentityHold(m_paths.appState, m_paths.proc, QDateTime::currentDateTimeUtc());
+    // A live sign-in checks the account itself, and its dialog is open.
+    if (!hold.present || hold.live)
+        return;
+    // As startMove's: no timeout and no parent (~Backend kills its
+    // children). A check killed halfway would free identity.lock while its
+    // rclone, left behind, may still be refreshing the token. Nothing is
+    // read from it: the hold it changes reaches the window through the
+    // watch on the state folder, and a refresh follows.
+    auto *process = new QProcess;
+    process->setStandardOutputFile(QProcess::nullDevice());
+    process->setStandardErrorFile(QProcess::nullDevice());
+    connect(process, &QProcess::finished, this, [this, process] {
+        process->deleteLater();
+        refresh();
+    });
+    connect(process, &QProcess::errorOccurred, this, [process](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            process->deleteLater();
+    });
+    // The account right after the command word, as every child names it.
+    process->start(m_paths.self, {"identity", "--account", m_paths.id, "--json"});
 }
 
 namespace {

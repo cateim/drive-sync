@@ -19,6 +19,7 @@
   "status.noLog": "O drive-sync ainda não rodou",
   "status.notLoaded": "O serviço do DriveSync não carrega",
   "status.configError": "A configuração do DriveSync desta conta não pode ser lida",
+  "status.accountHeld": "A sincronização desta conta está retida",
   "status.unavailable": "O systemd não responde",
   "status.conflicts": "Sincronizado, com cópias de conflito para resolver",
   "status.unknown": "O DriveSync não respondeu",

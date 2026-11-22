@@ -8,8 +8,12 @@ import "format.js" as Format
 Rectangle {
     id: panel
 
-    // I: Google no longer takes the token; the window opens its sign-in.
+    // I: Google no longer takes the token, or the account is held for its
+    // Google identity; the window opens its sign-in.
     signal signInRequested()
+    readonly property bool signInOffered: backend.managed
+        && (((status === "failed" || status === "fixFailed") && backend.causeKind === "signIn")
+            || status === "accountHeld")
 
     property double now
     readonly property string status: backend.status
@@ -61,6 +65,7 @@ Rectangle {
         case "unavailable": return qsTr("Can't ask systemd")
         case "configError": return qsTr("DriveSync cannot read this account's config")
         case "notLoaded": return qsTr("%1 doesn't load").arg(backend.serviceUnit)
+        case "accountHeld": return qsTr("Sync is held")
         case "noLog": return qsTr("No drive-sync log")
         case "fixing": return qsTr("Fixing Drive")
         case "fixWaiting": return qsTr("The fix is waiting for you")
@@ -241,6 +246,14 @@ Rectangle {
         case "notLoaded":
             lines.push(qsTr("LoadState is %1. See: systemctl --user status %2").arg(backend.causeDetail).arg(backend.serviceUnit))
             break
+        case "accountHeld":
+            // Until 5.5 signing in again is the one way out: no text names
+            // a disconnect, which does not exist yet.
+            lines.push(backend.causeKind === "otherAccount"
+                ? qsTr("The last sign-in returned another Google account than the one this folder syncs with, so nothing syncs. Use Sign in again… with the right account.")
+                : qsTr("DriveSync could not check which Google account the last sign-in returned, so nothing syncs until it can: %1. It checks again every hour; Sign in again… checks it now.").arg(backend.causeDetail),
+                lastSyncLine())
+            break
         case "noLog":
             lines.push(qsTr("Expected at %1.").arg(Format.home(backend.logPath)))
             break
@@ -337,8 +350,7 @@ Rectangle {
         }
 
         RowLayout {
-            visible: backend.managed && (panel.status === "failed" || panel.status === "fixFailed")
-                     && backend.causeKind === "signIn"
+            visible: panel.signInOffered
             spacing: 8
             Button {
                 text: qsTr("Sign in again…")

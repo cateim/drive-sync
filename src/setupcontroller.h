@@ -20,6 +20,12 @@ class SetupController : public QObject {
     // detail, since the sign-in still holds.
     Q_PROPERTY(QString state READ state NOTIFY changed)
     Q_PROPERTY(QString detail READ detail NOTIFY changed)
+    // Why a failed sign-in again ended as it did, from the command's answer:
+    // "otherAccount" or "unchecked" (the account is now held), "busy" (a run
+    // was under way, nothing was signed in), another of its reasons, or
+    // empty. The dialog words its answer by it; detail keeps the command's
+    // own text.
+    Q_PROPERTY(QString reason READ reason NOTIFY changed)
     // The folder the dialog offers first, then the one setup was started with.
     Q_PROPERTY(QString folder READ folder NOTIFY changed)
     // rclone's local sign-in address while the browser is awaited, for a
@@ -32,6 +38,7 @@ public:
 
     QString state() const { return m_state; }
     QString detail() const { return m_detail; }
+    QString reason() const { return m_reason; }
     QString folder() const { return m_folder; }
     QString link() const { return m_link; }
 
@@ -63,6 +70,7 @@ private:
     QString m_program;
     QString m_state = "idle";
     QString m_detail;
+    QString m_reason;
     QString m_folder;
     QString m_link;
     // The account the running sign-in is for; empty for a first setup's.

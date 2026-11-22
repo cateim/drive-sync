@@ -11,6 +11,7 @@
 
 #include "controlcommands.h"
 #include "fixcommand.h"
+#include "identity.h"
 #include "signin.h"
 #include "syncconfig.h"
 
@@ -265,6 +266,10 @@ int runFoldersCommand(const QStringList &arguments, const BackendPaths &paths, c
         path.remove(0, 1);
     while (path.endsWith('/'))
         path.chop(1);
+    // A listing reaches the remote with the account's token, which may be
+    // another Google account's while the account is held.
+    if (const QString held = identityHoldRefusal(paths, QDateTime::currentDateTimeUtc()); !held.isEmpty())
+        return commandAnswer(json, held, out, err);
 
     const auto config = loadSyncConfig(paths.config, nullptr);
     // The config's flags say how to reach its own remote; another remote

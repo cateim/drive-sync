@@ -30,6 +30,7 @@ void SetupController::signIn(const QString &account) {
         return;
     m_state = "signingIn";
     m_detail.clear();
+    m_reason.clear();
     m_signInAccount = account;
     emit changed();
     // Again: the account's own remote. A first setup names none.
@@ -47,6 +48,7 @@ void SetupController::cancel() {
     stopSignIn(m_signInAccount.isEmpty());
     m_state = "idle";
     m_detail.clear();
+    m_reason.clear();
     m_link.clear();
     emit changed();
 }
@@ -158,6 +160,7 @@ void SetupController::finished(const QByteArray &output) {
         }
         m_state = "failed";
         m_detail = answer.value("error").toString();
+        m_reason = answer.value("reason").toString();
         if (m_detail.isEmpty())
             m_detail = tr("DriveSync could not sign in to Google.");
         emit changed();

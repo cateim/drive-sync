@@ -37,7 +37,7 @@
     <main class="wrap">
       <header class="hero">
         <h1 data-i18n="privacy.h1">Privacy policy</h1>
-        <p class="updated" data-i18n="privacy.updated">Last updated: 19 November 2026</p>
+        <p class="updated" data-i18n="privacy.updated">Last updated: 22 November 2026</p>
       </header>
 
       <p data-i18n="privacy.intro">
@@ -54,7 +54,9 @@
         your Google Drive files (the <code>https://www.googleapis.com/auth/drive</code> scope).
         DriveSync needs the whole Drive because it mirrors it into a folder on your computer in
         both directions. It reads the names, sizes, dates and contents of your Drive files. It
-        asks for nothing else from your Google account.
+        asks for nothing else from your Google account. When you sign in with a Google client of
+        your own (for now on DriveSync's command line, <code>drive-sync signin --new --own-client</code>),
+        Google's screen names your own app instead of DriveSync, and asks for the same access.
       </p>
 
       <h2 data-i18n="privacy.useTitle">How DriveSync uses it</h2>
@@ -78,7 +80,10 @@
         </li>
         <li data-i18n="privacy.store2">
           The sign-in token Google gives back: in rclone's configuration file on your computer
-          (by default <code>~/.config/rclone/rclone.conf</code>).
+          (by default <code>~/.config/rclone/rclone.conf</code>). An account you sign in with your
+          own Google client keeps its token and that client (its ID and secret) in a file of its
+          own instead, <code>~/.config/drive-sync/accounts/&lt;account&gt;/rclone.conf</code>, which
+          only your user can read.
         </li>
         <li data-i18n="privacy.store3">
           The sync log, with file names: <code>~/.local/state/drive-sync-app/accounts/&lt;account&gt;/drive-sync.log</code>,
@@ -116,12 +121,16 @@
       <ul class="features">
         <li data-i18n="privacy.control1">
           Revoke DriveSync's access at any time on your Google account's
-          <a href="https://myaccount.google.com/connections">third-party connections</a> page.
+          <a href="https://myaccount.google.com/connections">third-party connections</a> page,
+          where an account signed in with your own Google client shows under your app's name.
           Syncing stops at the next run.
         </li>
         <li data-i18n="privacy.control2">
           Remove the token from your computer with <code>rclone config delete</code> followed by
-          the name of the Drive remote.
+          the name of the Drive remote. For an account signed in with your own Google client,
+          delete its <code>~/.config/drive-sync/accounts/&lt;account&gt;/rclone.conf</code>, or run
+          <code>drive-sync signin --abandon --account &lt;account&gt;</code> when it was never set up;
+          you can also delete that client, or its project, in Google Cloud.
         </li>
         <li data-i18n="privacy.control3">
           Uninstall the app with <code>sudo pacman -R drive-sync</code>, and delete the folders

@@ -178,7 +178,11 @@ bool takeAccountOption(QStringList *arguments, QString *id);
 // - run-condition, run, notify and fix-run (what the units call) take no
 //   --account in legacy mode, where they mean account1, and need one in
 //   accounts mode, so a plain unit never runs an instance's account;
-// - setup, takeover, watchdog and accounts take no --account.
+// - setup, takeover, watchdog and accounts take no --account;
+// - signin --new (arguments, the command's own, say so) takes no --account
+//   and always gets noAccountPaths(): it makes an account the resolver does
+//   not list yet; signin --abandon --account <id> takes an unfinished add of
+//   that id (newAccountPaths), and refuses an account with a config.json.
 // With no account at all, a command that acts on one gets noAccountPaths().
 struct AccountChoice {
     QList<BackendPaths> targets;
@@ -187,7 +191,19 @@ struct AccountChoice {
 };
 
 AccountChoice chooseAccounts(const AccountSet &set, const QString &command, const QString &id,
-                             const AccountRoots &roots);
+                             const AccountRoots &roots, const QStringList &arguments = {});
+
+// <configRoot>/accounts/<id>/rclone.conf: the rclone config of an account
+// made by "signin --new". Every removal of it uses this path, never one an
+// account record names, so a record edited by hand cannot point a removal
+// at rclone's shared file.
+QString accountRcloneConfigPath(const QString &configRoot, const QString &id);
+
+// An unfinished add: accounts/<id>/account.json that reads and says
+// DriveSync made it, with no config.json beside it. "signin --new" removes
+// and makes one again, never reuses it; "signin --abandon --account <id>"
+// removes it.
+bool isUnfinishedAdd(const AccountRoots &roots, const QString &id);
 
 // What main does with a command's arguments before it runs: run-condition
 // skips (1) while the move to account1 is under way, before any config is

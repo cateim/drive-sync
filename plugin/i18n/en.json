@@ -19,6 +19,7 @@
   "status.noLog": "drive-sync has not run yet",
   "status.notLoaded": "DriveSync's service does not load",
   "status.configError": "This account's DriveSync config cannot be read",
+  "status.accountHeld": "This account's sync is held",
   "status.unavailable": "systemd does not answer",
   "status.conflicts": "Synced, with conflict copies to sort out",
   "status.unknown": "DriveSync did not answer",

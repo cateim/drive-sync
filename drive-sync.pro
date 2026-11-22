@@ -7,6 +7,7 @@ TEMPLATE = app
 HEADERS += \
     src/accountmove.h \
     src/accountlist.h \
+    src/accountrecord.h \
     src/accounts.h \
     src/backend.h \
     src/blockeddeletes.h \
@@ -16,11 +17,13 @@ HEADERS += \
     src/firstsetup.h \
     src/fixcommand.h \
     src/fixstate.h \
+    src/identity.h \
     src/legacymigration.h \
     src/listingdiff.h \
     src/machineguard.h \
     src/notifier.h \
     src/oauthclient.h \
+    src/ownclient.h \
     src/pausestate.h \
     src/pluginsetup.h \
     src/selectivesync.h \
@@ -45,6 +48,7 @@ SOURCES += \
     src/main.cpp \
     src/accountmove.cpp \
     src/accountlist.cpp \
+    src/accountrecord.cpp \
     src/accounts.cpp \
     src/backend.cpp \
     src/blockeddeletes.cpp \
@@ -54,11 +58,13 @@ SOURCES += \
     src/firstsetup.cpp \
     src/fixcommand.cpp \
     src/fixstate.cpp \
+    src/identity.cpp \
     src/legacymigration.cpp \
     src/listingdiff.cpp \
     src/machineguard.cpp \
     src/notifier.cpp \
     src/oauthclient.cpp \
+    src/ownclient.cpp \
     src/pausestate.cpp \
     src/pluginsetup.cpp \
     src/selectivesync.cpp \

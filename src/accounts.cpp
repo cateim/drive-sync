@@ -10,6 +10,7 @@
 #include <QStandardPaths>
 #include <algorithm>
 
+#include "accountrecord.h"
 #include "controlcommands.h"
 
 namespace {
@@ -26,6 +27,7 @@ BackendPaths accountsLayoutPaths(const AccountRoots &roots, const QString &id) {
     BackendPaths paths = roots.base;
     paths.id = id;
     paths.config = roots.configRoot + "/accounts/" + id + "/config.json";
+    paths.accountRecord = roots.configRoot + "/accounts/" + id + "/account.json";
     paths.appState = roots.stateRoot + "/accounts/" + id;
     // drive-sync.sh never ran an account of the new layout: no resync mark to read.
     paths.stateDir.clear();
@@ -126,6 +128,10 @@ AccountSet resolveAccounts(const AccountRoots &roots) {
         BackendPaths paths = roots.base;
         paths.id = "account1";
         paths.config = roots.configRoot + "/config.json";
+        // No record in legacy mode: writing one would make accounts/, which
+        // flips the resolver to accounts mode with no account. Cleared, since
+        // a base copied from an account's paths (accountPathsCurrent) has one.
+        paths.accountRecord.clear();
         paths.appState = roots.stateRoot;
         paths.configRoot = roots.configRoot;
         paths.stateRoot = roots.stateRoot;
@@ -193,6 +199,7 @@ BackendPaths newAccountPaths(const AccountRoots &roots, const QString &id) {
 BackendPaths noAccountPaths(const AccountRoots &roots) {
     BackendPaths paths = roots.base;
     paths.config.clear();
+    paths.accountRecord.clear();
     paths.id.clear();
     paths.serviceUnit = "drive-sync.service";
     paths.timerUnit = "drive-sync.timer";
@@ -246,7 +253,7 @@ bool takeAccountOption(QStringList *arguments, QString *id) {
 }
 
 AccountChoice chooseAccounts(const AccountSet &set, const QString &command, const QString &id,
-                             const AccountRoots &roots) {
+                             const AccountRoots &roots, const QStringList &arguments) {
     AccountChoice choice;
     const auto refuse = [&choice](const QString &error) {
         choice.targets.clear();
@@ -263,7 +270,7 @@ AccountChoice chooseAccounts(const AccountSet &set, const QString &command, cons
 
     static const QStringList noAccountOption{"setup", "takeover", "watchdog", "accounts"};
     static const QStringList everyAccount{"status", "sync", "pause", "resume"};
-    static const QStringList onlyAccount{"fix", "deletes", "settings", "folders", "signin"};
+    static const QStringList onlyAccount{"fix", "deletes", "settings", "folders", "signin", "identity"};
     static const QStringList unitCommands{"run-condition", "run", "notify", "fix-run"};
     if (noAccountOption.contains(command)) {
         if (!id.isEmpty())
@@ -293,6 +300,27 @@ AccountChoice chooseAccounts(const AccountSet &set, const QString &command, cons
         if (set.mode != "legacy" && id.isEmpty())
             return refuse(QString("%1 needs --account <id> in the accounts layout; accounts: %2")
                               .arg(command, ids.isEmpty() ? QString("none") : ids.join(", ")));
+    }
+    // signin --new makes an account the resolver does not list yet, so it
+    // names none and works from the view with no account; the command
+    // itself refuses when any account is listed (step 5.3).
+    if (command == "signin" && arguments.contains("--new")) {
+        if (!id.isEmpty())
+            return refuse("usage: drive-sync signin --new takes no --account");
+        choice.targets = {noAccountPaths(roots)};
+        return choice;
+    }
+    // signin --abandon --account <id> removes an unfinished add, which the
+    // resolver does not list, and never touches an account with a config.
+    if (command == "signin" && arguments.contains("--abandon") && !id.isEmpty()) {
+        for (const BackendPaths &account : set.accounts)
+            if (account.id == id)
+                return refuse(QString("%1 has a config (%2), so it is no unfinished add; nothing was removed")
+                                  .arg(id, account.config));
+        if (set.mode == "accounts" && isUnfinishedAdd(roots, id)) {
+            choice.targets = {newAccountPaths(roots, id)};
+            return choice;
+        }
     }
     if (!id.isEmpty()) {
         for (const BackendPaths &account : set.accounts)
@@ -364,7 +392,8 @@ int dispatchToAccounts(const QString &command, const QStringList &arguments, con
     // Twice at most: a writer whose account moved while it waited for the
     // lock says so (kAccountPathsMoved) before it prints anything.
     for (int attempt = 0; attempt < 2; ++attempt) {
-        const AccountChoice choice = chooseAccounts(attempt == 0 ? set : resolveAccounts(roots), command, id, roots);
+        const AccountChoice choice =
+            chooseAccounts(attempt == 0 ? set : resolveAccounts(roots), command, id, roots, rest);
         if (!choice.error.isEmpty()) {
             commandAnswer(json, choice.error, out, err);
             return choice.exitCode;
@@ -374,4 +403,18 @@ int dispatchToAccounts(const QString &command, const QStringList &arguments, con
             return code;
     }
     return commandAnswer(json, "DriveSync's accounts changed twice while this waited; try again", out, err);
+}
+
+QString accountRcloneConfigPath(const QString &configRoot, const QString &id) {
+    return configRoot + "/accounts/" + id + "/rclone.conf";
+}
+
+bool isUnfinishedAdd(const AccountRoots &roots, const QString &id) {
+    if (!validAccountId(id))
+        return false;
+    const QString folder = roots.configRoot + "/accounts/" + id;
+    if (QFileInfo::exists(folder + "/config.json"))
+        return false;
+    const auto record = readAccountRecord(folder + "/account.json", nullptr);
+    return record && record->madeByDriveSync;
 }

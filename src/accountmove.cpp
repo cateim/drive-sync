@@ -18,6 +18,7 @@
 
 #include "controlcommands.h"
 #include "fixstate.h"
+#include "identity.h"
 #include "machineguard.h"
 #include "settingscommand.h"
 #include "syncconfig.h"
@@ -618,11 +619,15 @@ int runAccountsCommand(const QStringList &arguments, const AccountRoots &roots, 
 
     if (json) {
         QJsonArray accounts;
-        for (const BackendPaths &account : set.accounts)
+        for (const BackendPaths &account : set.accounts) {
+            const IdentityStatus identity = identityStatus(account);
             accounts.append(QJsonObject{{"id", account.id},
                                         {"label", account.label},
                                         {"folder", account.drive},
-                                        {"configError", accountConfigError(account)}});
+                                        {"configError", accountConfigError(account)},
+                                        {"identity", identity.identity},
+                                        {"identityError", identity.error}});
+        }
         QJsonArray notices;
         for (const AccountNotice &notice : set.notices)
             notices.append(QJsonObject{{"kind", notice.kind}, {"path", notice.path}});
@@ -640,7 +645,7 @@ int runAccountsCommand(const QStringList &arguments, const AccountRoots &roots, 
     }
     out << "mode: " << set.mode << "\n";
     for (const BackendPaths &account : set.accounts)
-        out << account.id << "  " << account.label << "  " << account.drive << "\n";
+        out << account.id << "  " << account.label << "  " << account.drive << "  " << identityLine(account) << "\n";
     for (const AccountNotice &notice : set.notices)
         out << notice.kind << ": " << notice.path << "\n";
     if (move)

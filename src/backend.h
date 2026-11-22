@@ -46,6 +46,10 @@ struct BackendPaths {
     // What the window, the bar and the cards call the account (accountLabel,
     // set by the resolver over the whole set); empty in paths built by hand.
     QString label{};
+    // The account record (accountrecord.h): <configRoot>/accounts/<id>/account.json
+    // in accounts mode; empty in legacy mode, in the view with no account and
+    // in paths built by hand, which therefore never write one.
+    QString accountRecord{};
 
     // The state folder shared by every account: the takeover lock and the
     // move's journal live there. Paths with no state root use appState.
@@ -280,6 +284,10 @@ private:
     void updateBlocked(const QString &logText);
     void setMessage(const QString &message);
     void control(const QStringList &arguments);
+    // Once, when this Backend starts: a held account (a hold that is not a
+    // live sign-in's) is checked again by "drive-sync identity --account
+    // <id> --json", in accounts mode only.
+    void retryHeldIdentity();
     void run(const QString &program, const QStringList &arguments,
              std::function<void(bool ok, const QByteArray &output)> done);
 

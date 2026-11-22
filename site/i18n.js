@@ -68,7 +68,7 @@ const PT = {
   "privacy.description":
     "Como o DriveSync acessa, usa, guarda e compartilha dados de usuário do Google: ele roda no seu computador, e o desenvolvedor não recebe nenhum dado seu.",
   "privacy.h1": "Política de privacidade",
-  "privacy.updated": "Atualizada em 19 de novembro de 2026",
+  "privacy.updated": "Atualizada em 22 de novembro de 2026",
   "privacy.intro": `
         O DriveSync é um app de desktop que roda no seu próprio computador. Ele mantém uma pasta
         desse computador e o seu Google Drive sincronizados, usando o
@@ -82,7 +82,9 @@ const PT = {
         <code>https://www.googleapis.com/auth/drive</code>). O DriveSync precisa do Drive inteiro
         porque espelha o Drive numa pasta do seu computador, nos dois sentidos. Ele lê os nomes,
         tamanhos, datas e conteúdos dos arquivos do seu Drive. Ele não pede mais nada da sua
-        conta Google.`,
+        conta Google. Quando você entra com um cliente Google seu (por enquanto na linha de
+        comando do DriveSync, <code>drive-sync signin --new --own-client</code>), a tela do Google
+        mostra o nome do seu próprio app em vez do DriveSync, e pede o mesmo acesso.`,
   "privacy.useTitle": "Como o DriveSync usa esse acesso",
   "privacy.use1": `
         Só para manter as duas cópias iguais e para mostrar a você como isso está indo. Em cada
@@ -101,7 +103,11 @@ const PT = {
           <code>~/.local/state/drive-sync-app/accounts/&lt;conta&gt;/allowed-backup/</code>, e ficam lá até você apagá-los.`,
   "privacy.store2": `
           O token de acesso que o Google devolve: no arquivo de configuração do rclone no seu
-          computador (por padrão <code>~/.config/rclone/rclone.conf</code>).`,
+          computador (por padrão <code>~/.config/rclone/rclone.conf</code>). Uma conta em que você
+          entra com o seu próprio cliente Google guarda o token e esse cliente (o ID e o segredo
+          dele) num arquivo só dela,
+          <code>~/.config/drive-sync/accounts/&lt;conta&gt;/rclone.conf</code>, que só o seu usuário
+          consegue ler.`,
   "privacy.store3": `
           O log da sincronização, com os nomes dos arquivos: <code>~/.local/state/drive-sync-app/accounts/&lt;conta&gt;/drive-sync.log</code>,
           ou <code>~/.local/state/drive-sync.log</code> num drive-sync que o DriveSync assumiu ou que uma
@@ -131,10 +137,14 @@ const PT = {
   "privacy.control1": `
           Retire o acesso do DriveSync a qualquer momento na página de
           <a href="https://myaccount.google.com/connections">conexões com terceiros</a> da sua
-          conta Google. A sincronização para na rodada seguinte.`,
+          conta Google, onde uma conta em que você entrou com o seu próprio cliente Google aparece
+          com o nome do seu app. A sincronização para na rodada seguinte.`,
   "privacy.control2": `
           Apague o token do seu computador com <code>rclone config delete</code> seguido do nome
-          do remote do Drive.`,
+          do remote do Drive. Numa conta em que você entrou com o seu próprio cliente Google, apague
+          o <code>~/.config/drive-sync/accounts/&lt;conta&gt;/rclone.conf</code> dela, ou rode
+          <code>drive-sync signin --abandon --account &lt;conta&gt;</code> se ela nunca foi
+          configurada; você também pode apagar esse cliente, ou o projeto dele, no Google Cloud.`,
   "privacy.control3": `
           Desinstale o app com <code>sudo pacman -R drive-sync</code>, e apague as pastas listadas
           acima se quiser que elas sumam também. Os seus arquivos continuam na pasta e no seu

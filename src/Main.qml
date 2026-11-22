@@ -91,15 +91,18 @@ ApplicationWindow {
             if (!setupDialog.again)
                 return
             setupDialog.close()
+            // The sign-in may just have lifted a hold, which the state read
+            // before it still shows: read it again first.
+            backend.refresh()
             if (backend.canSyncNow)
                 backend.syncNow()
         }
     }
     // No drive-sync at all: T offers first setup instead of a takeover.
     readonly property bool setupOffered: takeoverSetup.state === "none" && !backend.managed
-    // Google no longer takes the token of the drive-sync DriveSync runs.
-    readonly property bool signInNeeded: backend.managed && (backend.status === "failed" || backend.status === "fixFailed")
-                                         && backend.causeKind === "signIn"
+    // Google no longer takes the token of the drive-sync DriveSync runs, or
+    // the account is held for its Google identity (the panel offers both).
+    readonly property bool signInNeeded: statusPanel.signInOffered
 
     // Runs take about half of each 15 min tick, so the offer is often away
     // when the user looks. T during a run arms it: the dialog opens by itself
@@ -325,6 +328,7 @@ ApplicationWindow {
             }
 
             StatusPanel {
+                id: statusPanel
                 Layout.fillWidth: true
                 now: win.now
                 onSignInRequested: setupDialog.openAgain()

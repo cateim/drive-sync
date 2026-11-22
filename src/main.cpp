@@ -22,6 +22,7 @@
 #include "fixcommand.h"
 #include "legacymigration.h"
 #include "notifier.h"
+#include "oauthclient.h"
 #include "pluginsetup.h"
 #include "selectivesync.h"
 #include "settingscommand.h"
@@ -50,7 +51,7 @@ int main(int argc, char *argv[]) {
     // bar and the units can call them without touching Wayland.
     static const QStringList headless{"status", "sync", "pause", "resume", "run-condition", "run", "notify",
                                       "watchdog", "takeover", "fix", "fix-run", "deletes", "signin", "setup", "settings", "folders",
-                                      "accounts"};
+                                      "accounts", "identity"};
     if (headless.contains(command)) {
         QCoreApplication app(argc, argv);
         app.setApplicationName("drive-sync");
@@ -67,6 +68,15 @@ int main(int argc, char *argv[]) {
             [&](const QStringList &rest, const QList<BackendPaths> &accounts) -> int {
                 // Every command but status, sync, pause and resume gets one account.
                 const BackendPaths &paths = accounts.first();
+                // What the account's identity is read with: rclone, and this
+                // build's client to classify the remote and to keep out of
+                // every text (notify, the watchdog and the identity command).
+                const auto identityTools = [] {
+                    NotifyIdentityTools tools;
+                    tools.record.rclone = tools.identity.rclone = QStandardPaths::findExecutable("rclone");
+                    tools.record.shipped = tools.identity.scrub = shippedOAuthClient();
+                    return tools;
+                };
                 // An old drive-sync next to accounts is looked for in the
                 // real home here, never by a reader on its own.
                 if (command == "status")
@@ -106,6 +116,12 @@ int main(int argc, char *argv[]) {
                     return runFoldersCommand(rest, paths, QStandardPaths::findExecutable("rclone"), out, err);
                 if (command == "settings")
                     return runSettingsCommand(rest, paths, TakeoverPaths::defaults(), out, err);
+                // A held account checked again; the window runs it once when
+                // it shows one, the watchdog every hour.
+                if (command == "identity") {
+                    const NotifyIdentityTools identity = identityTools();
+                    return runIdentityCommand(rest, paths, identity.record, identity.identity, out, err);
+                }
                 if (command == "notify" || command == "watchdog" || command == "fix-run") {
                     // The cards are read by a person, in the Omarchy language.
                     Translator translator;
@@ -119,12 +135,17 @@ int main(int argc, char *argv[]) {
                         tools.bareTitlesMark =
                             set.accounts.size() == 1 ? paths.globalState() + "/notify-bare-titles.done" : QString();
                     const QDateTime now = QDateTime::currentDateTimeUtc();
-                    if (command == "notify")
-                        return runNotifyCommand(qEnvironmentVariable("SERVICE_RESULT"), paths, tools, now);
-                    // The watchdog makes the move first, then resolves every
-                    // account itself.
-                    if (command == "watchdog")
-                        return runWatchdogCommand(roots, TakeoverPaths::defaults(), tools, now);
+                    if (command == "notify" || command == "watchdog") {
+                        // notify: the account's first identity read after a
+                        // run that worked. The watchdog: a held account
+                        // checked again every hour.
+                        const NotifyIdentityTools identity = identityTools();
+                        if (command == "notify")
+                            return runNotifyCommand(qEnvironmentVariable("SERVICE_RESULT"), paths, tools, now, identity);
+                        // The watchdog makes the move first, then resolves
+                        // every account itself.
+                        return runWatchdogCommand(roots, TakeoverPaths::defaults(), tools, now, identity);
+                    }
                     QString error;
                     const auto config = loadSyncConfig(paths.config, &error);
                     return runFixUnit(paths, config.value_or(SyncConfig()), FixTools::defaults(), tools,

@@ -13,8 +13,9 @@ and a bar widget, driven from the keyboard.
 - **Status**: in sync, syncing now (with the phase and a progress bar against
   the usual run time), resync in progress, failed (with the same cause the
   desktop notification names and how to recover), cut off, timer off, late
-  (no success in three sync intervals: 45 minutes at the usual 15), or a fix
-  at work or waiting for you.
+  (no success in three sync intervals: 45 minutes at the usual 15), a fix
+  at work or waiting for you, or held because the last sign-in returned
+  another Google account (or DriveSync could not check which one).
 - **Runs**: the last 40 runs from the log, each with what changed in the
   cloud and on the notebook, file by file, and its errors.
 - **Conflict copies**: the `*.conflictN` files bisync left in `~/Drive` when a
@@ -32,12 +33,15 @@ and a bar widget, driven from the keyboard.
   until the next 8:00 or until you resume. A pause survives a reboot.
 - **Notifications**: a card when a run fails, a reminder every hour while it
   keeps failing, and a note once it works again; an hourly check for a timer
-  that is off; a daily reminder of a pause with no end. Each card about one
+  that is off; a daily reminder of a pause with no end; a card when an
+  account is held, again every hour while it lasts, and a note once it is
+  no longer held. Each card about one
   account names it in its title (`Drive stopped syncing (Drive2)`), so one
   account's recovery never closes another account's card.
 - **First setup**: with no drive-sync at all, signs in to Google in the
   browser, takes the folder you pick and starts the sync after a dry run you
-  confirm; when Google later drops the sign-in, `I` signs in again.
+  confirm; when Google later drops the sign-in, `I` signs in again, and
+  checks that the browser returned the same Google account.
 - **Takeover**: runs an existing drive-sync from DriveSync's own units with
   the same rclone command, so no resync is needed (going back is by hand
   once DriveSync keeps its accounts under `accounts/`).
@@ -54,7 +58,8 @@ to its bar widget and, when you accept, the bar layout through
 `omarchy plugin`. After a takeover or a first setup it also owns
 `~/.config/drive-sync/` and the account's user timer
 (`drive-sync@account1.timer`), and a first setup adds the `drive-sync` remote
-to `rclone.conf` through rclone itself. A sync interval other than 15
+to `rclone.conf` through rclone itself (`signin --new` writes the new
+account's own `rclone.conf` instead, below). A sync interval other than 15
 minutes, set in Settings, is written as
 `~/.config/systemd/user/drive-sync@account1.timer.d/drive-sync-interval.conf`
 (`drive-sync.timer.d/` for the single config of older versions, until the
@@ -109,7 +114,7 @@ button names its key when the pointer rests on it.
 | `P`              | Pause for 1 hour, until 8:00 or until resumed                   |
 | `U`              | Resume, and start a run                                         |
 | `T`              | Set up drive-sync, or take over the one you have, when offered  |
-| `I`              | Sign in to Google again, when Google no longer accepts it       |
+| `I`              | Sign in to Google again, after a refused token or a hold        |
 | `F`, `X`         | Fix a broken sync, or cancel the fix in its dialog              |
 | `C`, `L`         | Keep the cloud's or the notebook's file, in the fix's questions |
 | `D`              | Review what a max-delete stop would delete                      |
@@ -139,8 +144,11 @@ button names its key when the pointer rests on it.
 | `~/.config/drive-sync/machine.json`                         | The `runOnlyWhen` check that holds every account's runs on the wrong home |
 | `~/.local/state/drive-sync-app/accounts/<id>/paused.json`   | A pause, and when it ends                                    |
 | `~/.local/state/drive-sync-app/accounts/<id>/fix.json`      | A fix: its step, the dry run's count and its questions       |
+| `~/.config/drive-sync/accounts/<id>/account.json`           | The account's record: its rclone remote, the rclone config that holds it, who made it, and its My Drive root id (never shown) |
+| `~/.local/state/drive-sync-app/accounts/<id>/identity-hold.json` | A hold on the account's runs, and why                   |
 | `find ~/Drive -name '*.conflict[0-9]*'`                     | Conflict copies (`.git`, `node_modules` and `.venv` skipped) |
-| `rclone listremotes`, `rclone config dump`                  | Sign-in only: whether the `drive-sync` remote exists and holds a token, read in memory and never shown |
+| `rclone listremotes`, `rclone config dump`                  | Sign-in, the account's record and the identity check: whether the remote exists, how it is set up and its token, read in memory and never shown |
+| `rclone -vv lsjson <remote>: --max-depth 1 --dirs-only`     | The account's My Drive root id, after a run that worked, a sign-in again or a check of a held account: rclone's debug output stays in memory and is never shown |
 | `rclone lsjson <remote>:<folder> --dirs-only`               | Settings and first setup only: one level of the cloud's folders, nothing copied |
 
 The log is watched, systemd is polled every 30 seconds (5 while a run is
@@ -172,7 +180,8 @@ syncs, wherever it is.
 The widget reads `drive-sync status --json --all` (version 3), so it shows
 what the window shows. The icon is the account that needs you most: an
 account whose `config.json` cannot be read is an error of its own ("This
-account's DriveSync config cannot be read", `configError`), and an old
+account's DriveSync config cannot be read", `configError`), so is a held
+account (`accountHeld`: the sync is held, and the panel says why), and an old
 drive-sync found next to DriveSync's accounts is a line in the panel. With
 one account the panel is the one above. From two accounts on, it lists one
 block per account (its label, headline, last sync, next run and, when it
@@ -237,6 +246,16 @@ sync was ever confirmed says so ("press F"), never that the filters changed.
 The Google client DriveSync signs in with is compiled in from
 `src/oauthclient.local.h`, which is not in the repository; a build without it
 says "this build has no Google client" (see `src/oauthclient.local.h.example`).
+That client is the maintainer's, and Google blocks it for anyone but the
+owner of its Google Cloud project ("This app is blocked"). Anyone else signs
+in with a Google client of their own, for now from the command line only
+(`drive-sync signin --new --own-client`, see
+[Your own Google client](#your-own-google-client)); the window's own-client flow comes in a
+later version. The compiled-in client also tells DriveSync whether
+`account1`'s remote is the one DriveSync made: the account's record keeps
+that from the first time it is written (after the first run that works, or
+the first sign-in again) and never decides it again, so install only a
+build that has the client.
 
 ### Signing in again
 
@@ -248,6 +267,50 @@ config uses, with that remote's own client (a taken-over setup keeps the one
 it was made with), and then starts a run. A fix that stopped on the token
 says the same: sign in again (`I`), then retry it (`F`). A network failure
 while fetching the token is an ordinary error, not a sign-in.
+
+Signing in again also checks that the browser returned the same Google
+account. Each account remembers which one it syncs with: after its first
+run that works, DriveSync reads the account's My Drive root id from rclone
+and stores it in `~/.config/drive-sync/accounts/<id>/account.json`; the id
+is never printed, and a read that fails is only tried again after a run at
+least an hour later (`drive-sync accounts` shows each account's identity as
+stored, not stored yet with the reason, or not read yet). While the browser
+is open the account's runs wait, and a run already under way refuses the
+sign-in. Afterwards the root id is read again and compared: the same
+account (or none stored yet, which stores it) lets the sync go on and
+starts a run. Another Google account holds the account, and so does a
+check that cannot be made, so the folder never syncs with an account it
+was not set up with. A sign-in that is cancelled, fails or is stopped
+leaves the account as it was, held or not; one killed halfway leaves it
+held. A remote that sets `root_folder_id`, a shared drive (`team_drive`)
+or a remote missing from its rclone config cannot be checked, so signing
+in again is refused for it, with the reason, before anything changes. A
+drive-sync not yet moved to `account1` signs in again as before, with no
+check.
+
+#### A held account
+
+A held account shows as held (`accountHeld`) in the window ("Sync is
+held"), on the bar and in `drive-sync status`, with why: the last sign-in
+returned another Google account than the one the folder syncs with, or
+DriveSync could not check which one it was (with the reason). Nothing that
+reaches its Google
+Drive runs: the timer's ticks skip it, `sync` and `run` refuse, `resume`
+lifts a pause but starts no run, a fix cannot start and one under way stops
+at its next step, `folders` and `deletes --allow` refuse, and so do the
+Settings changes that need a resync (the folder, the filters, the cloud
+folders); the interval and the max-delete
+guard still save, and `pause`, `status`, `accounts` and `deletes --list`
+work as before. A card says so at once, again every hour while it lasts,
+and once it is no longer held.
+
+`I` (or the button in the window) signs in again, this time with the right
+account. DriveSync also checks a held account again by itself: the
+watchdog every hour, the window once when it opens on it, and
+`drive-sync identity` when you ask. A check lifts the hold when the
+account's sign-in belongs to the right Google account again (a token put
+right by hand, for example); one that cannot be made keeps the account
+held, and one held for another Google account stays so.
 
 ## Settings
 
@@ -432,6 +495,9 @@ drive-sync pause [--minutes N | --until-tomorrow]   # no flag: until resumed
 drive-sync resume           # end the pause and start a run
 drive-sync signin           # sign in to Google in the browser (first setup, or again)
 drive-sync signin --abandon # remove a drive-sync remote whose sign-in never finished
+drive-sync signin --new --own-client < client_secret.json   # the first account, with your own Google client (below)
+drive-sync signin --abandon --account <id>   # remove what a signin --new left that was never set up
+drive-sync identity         # check a held account again; with no hold, only what is stored
 drive-sync setup --folder <path> [--skip <cloud folder>]... [--filters <file>|-]   # first setup, after signin; --filters imports an earlier sync's rules
 drive-sync settings         # the settings; with one change: --interval N | --max-delete N |
                             # --folder <path> | --filters <file> (- reads stdin) | --skip <cloud folder>... | --skip-none
@@ -439,15 +505,17 @@ drive-sync folders [--remote <remote:>] [[--] <cloud folder>]   # one level of t
 drive-sync takeover --check | --apply | --undo
 drive-sync fix --start | --confirm | --answers <file.json> | --cancel | --retry
 drive-sync deletes --list | --allow <count>   # after a max-delete stop
-drive-sync accounts [--json]                  # the mode, the accounts, and whether the move to account1 can go
+drive-sync accounts [--json]                  # the mode, the accounts with their identity, and whether the move to account1 can go
 drive-sync accounts --migrate                 # make that move now (the window and the watchdog also do)
 ```
 
-Every command but `setup`, `takeover`, `watchdog` and `accounts` takes
-`--account <id>` (`account1`...) as its first two arguments:
+Every command but `setup`, `takeover`, `watchdog`, `accounts` and
+`signin --new` takes `--account <id>` (`account1`...) as its first two
+arguments:
 `drive-sync settings --account account1 --interval 30`. Without it,
 `status`, `sync`, `pause` and `resume` act on every account, and the others
-on the only one (with several they ask for `--account`). `open --account
+on the only one, `identity` included (with several they ask for
+`--account`). `open --account
 <id>` opens the window on that account; an id DriveSync does not list exits
 1 and names the ones it does. With one account,
 `status` prints the same line as before; from two on, one block per
@@ -455,19 +523,28 @@ account: `<label> (<id>)`, then its line indented by two spaces.
 `status --json` describes the account that needs you most, `status --json
 --all` lists them all (`--all` needs `--json`), and `sync`, `pause` and `resume --json` add `accounts`, one
 `{"id", "ok", "error"}` each. `accounts --json` answers `{"ok", "error",
-"mode", "accounts": [{"id", "label", "folder", "configError"}],
+"mode", "accounts": [{"id", "label", "folder", "configError", "identity",
+"identityError"}],
 "moveBlocker", "notices"}`, plus `move` (`{"result", "reason"}`, the result
 `moved`, `notNeeded`, `deferred`, `rolledBack` or `stuck`) with `--migrate`,
 which exits 1 unless the move went or was not needed.
 
 `sync`, `pause`, `resume`, `signin`, `setup`, `takeover`, `fix`, `deletes`,
 `settings` and `folders` take `--json` and answer `{"ok": ..., "error": ...}`.
+`identity --json` answers exactly `{"ok", "error", "identity", "held"}`:
+`identity` is `stored`, `missing`, `matched`, `otherAccount`, `unchecked`
+or `skipped`, `held` whether the account is still held, and the command
+exits 1 while it is. The root id is never printed.
 `settings --json` adds `folder`, `remote`, `intervalMinutes`, `maxDelete`,
 `filtersFile`, `filters`, `skipped` and `skipError`; a change adds
 `fixStarted`. `folders --json` adds `folders`, each `{name, path, local,
 unsupported}`. `signin --json` first
 prints `{"link": ...}` once rclone has its local sign-in address, and refuses a
-`drive-sync` remote it did not make with `reason` `remoteExists`. `fix --answers` reads `{"<path>": "cloud" |
+`drive-sync` remote it did not make with `reason` `remoteExists`; signing
+in again adds `reason` `busy` (a run was under way), `otherAccount` or
+`unchecked` when it refuses or holds the account. `signin --new --json`
+prints `{"account": "<id>"}` before anything else (as text, `account
+<id>`). `fix --answers` reads `{"<path>": "cloud" |
 "notebook"}` with an answer for every file the fix asked about. `deletes
 --list --json` adds `count`, `cloudCount`, `notebookCount`, `guardCount`,
 `guardTotal`, `runStart` and `list` (at most 500 `{path, deletedInCloud}`);
@@ -492,6 +569,50 @@ drive-sync that was not taken over is one entry with an empty `id` and
 `managed` false; with nothing at all (no old log either) `accounts` is
 empty, `tone` is `error` and `worst` is empty. Plain `--json` stays version
 2, byte for byte, for an older widget.
+
+### Your own Google client
+
+Google blocks DriveSync's compiled-in client for anyone but the owner of
+its Google Cloud project, so every other user signs in with a client of
+their own. In this version that is on the command line only, and only for
+the first account; the window's own-client flow comes in a later version.
+To make the client:
+
+1. Turn on 2-Step Verification on the Google account: Google Cloud asks
+   for it before it creates a project or a client.
+2. In the Google Cloud console, create a project and enable the Google
+   Drive API in it.
+3. In Google Auth Platform, get started with the audience External.
+4. Create a client of type "Desktop app" and download its JSON file.
+5. Publish the app "In production": while it is in Testing, the sign-in
+   expires every 7 days.
+
+Then give it to DriveSync on stdin, either the file Google downloads or
+`{"clientId": "...", "clientSecret": "..."}`:
+
+```sh
+drive-sync signin --new --own-client < ~/Downloads/client_secret_<...>.json
+```
+
+DriveSync checks the client before it writes anything (a Web application
+client is refused: create one of type Desktop app), keeps it only in the
+new account's own `~/.config/drive-sync/accounts/account1/rclone.conf`,
+private (0600) from its first byte, as the remote `drive-sync-account1`,
+and never puts it on a command line, in its own files or in its output;
+rclone's shared `~/.config/rclone/rclone.conf` is never touched. The
+browser opens through rclone's flow, as in first setup. Google's "Google
+hasn't verified this app" screen is expected for your own app: Advanced,
+then "Go to <your app> (unsafe)", then the consent. Afterwards DriveSync
+reads and stores which Google account the sign-in belongs to.
+
+`signin --new` is refused while DriveSync has any account, and on a
+drive-sync not yet moved to `account1`. A sign-in that fails, is cancelled
+or is stopped removes what it made. One that worked leaves an account that
+is not set up yet (no folder, no config, no timer), which
+`drive-sync signin --abandon --account account1` removes. Until the window
+can set such an account up, remove it before you run first setup: the
+window still offers setup, which signs in with the compiled-in client and
+would leave an account that mixes the two.
 
 ## When the move to accounts stops
 
@@ -534,7 +655,11 @@ bin/install
 It builds the app, packages it with `makepkg` and installs it with pacman
 (asks for the sudo password). DriveSync then shows up in the Omarchy launcher
 (`Super + Space`). makepkg works under `build/`, which drive-sync leaves out
-of the Google Drive mirror.
+of the Google Drive mirror. Install only a build made with
+`src/oauthclient.local.h` in place (see [First setup](#first-setup)): the
+build itself says nothing when it is missing, but that build cannot sign in
+("this build has no Google client") and would record `account1`'s remote
+as one DriveSync did not make, for good.
 
 ## Develop
 
@@ -542,7 +667,7 @@ of the Google Drive mirror.
 bin/build            # build/drive-sync
 bin/harness --scenario running --out build/shot.png   # look at the window over made-up data
 bin/test             # Qt Test, offscreen
-cp src/oauthclient.local.h.example src/oauthclient.local.h   # then fill in the Google client, to sign in
+cp src/oauthclient.local.h.example src/oauthclient.local.h   # then fill in the Google client: first setup signs in with it, and account1's record is classified by it
 (cd plugin && node --test tests/*.test.mjs)   # the bar widget's logic
 ```
 

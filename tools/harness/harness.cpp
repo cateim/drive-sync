@@ -23,6 +23,11 @@
 //                                        stuck; implies --managed)
 //                                        two-accounts: account1 (Drive, the usual runs and conflict copies) and
 //                                        account2 (Drive2, the same runs, then lost listings) in accounts/
+//                                        account-held: account1 in accounts/, held for its Google identity
+//                                        (identity-hold.json in its state folder; implies --managed)
+//   --hold otherAccount|unchecked        account-held's cause (otherAccount by default)
+//   --signin otherAccount|unchecked|busy   the fake sign-in answers at once, refused with that reason, as
+//                                        "signin --account <id> --json" does for a held or busy account
 //   --select <id>                        selects that account after the window is up, as a click or ] does
 //   --clock "<Qt format>"                the bar clock; without it, the system locale's hours
 //   --pause none|hour|forever|ended      a pause mark; --managed: DriveSync's own units
@@ -63,6 +68,7 @@
 #include "backend.h"
 #include "clockformat.h"
 #include "fixstate.h"
+#include "identity.h"
 #include "pausestate.h"
 #include "pluginsetup.h"
 #include "settingscontroller.h"
@@ -236,7 +242,8 @@ esac
                       dir.filePath("proc"), systemctl, QStandardPaths::findExecutable("find"), dir.filePath("app"),
                       QString(), QString()};
     fake.managed = args.contains("--managed") || fix != "none" || scenario == "signin-needed" || scenario == "config-error"
-                   || scenario == "stale-config" || scenario == "move-stuck" || scenario == "two-accounts";
+                   || scenario == "stale-config" || scenario == "move-stuck" || scenario == "two-accounts"
+                   || scenario == "account-held";
     // The resolver reads these made-up roots, as the window reads the home.
     AccountRoots roots;
     roots.configRoot = dir.filePath("config");
@@ -278,6 +285,21 @@ esac
         put(migrationJournalPath(roots.stateRoot),
             R"({"version": 1, "account": "account1", "moves": [], "created": [], "plainTimerEnabled": true, )"
             R"("plainTimerActive": true, "stuck": true, "stuckReason": "paused.json is at both places"})");
+    }
+    if (scenario == "account-held") {
+        // account1 in accounts/, held as a sign-in again or the hourly check
+        // leaves it: the hold in the account's own state folder, before the
+        // window reads it. The fake drive-sync's "identity" keeps it.
+        writeConfig(dir.filePath("config/accounts/account1/config.json"));
+        const AccountSet set = resolveAccounts(roots);
+        IdentityHold hold;
+        hold.cause = opt("--hold", "otherAccount");
+        hold.since = QDateTime::currentDateTimeUtc().addSecs(-1800);
+        if (hold.cause == "unchecked")
+            hold.reason = "rclone did not answer within 40 s";
+        QString error = "the resolver lists no account";
+        if (set.accounts.isEmpty() || !writeIdentityHold(set.accounts.first().appState, hold, &error))
+            qFatal("cannot write the hold: %s", qPrintable(error));
     }
     if (scenario == "config-error") {
         // An account whose config.json is no longer JSON: listed, managed,
@@ -355,8 +377,23 @@ esac
     // and logs the calls, which are printed at the end. Its sign-in waits for
     // a browser that never answers, or, for setup-folder, ends at once. The
     // window's "signin --abandon" runs detached and can outlive the temp dir.
+    // --signin: what "signin --account <id> --json" answers for a held or
+    // busy account (signin.cpp's texts), at once.
+    const QString signinRefused = opt("--signin", "");
+    const QString signinRefusal =
+        signinRefused == "otherAccount" ? "the browser signed in to another Google account than the one this folder "
+                                          "syncs with; sign in again with that account"
+        : signinRefused == "unchecked" ? "DriveSync could not check which Google account the sign-in returned: rclone "
+                                         "did not answer within 40 s"
+        : signinRefused == "busy" ? "a run of this account is under way; sign in when it ends"
+        : QString();
     const QString signinAnswer = scenario == "setup-folder"
         ? "echo '{\"ok\":true,\"error\":\"\"}'; exit 0"
+        : !signinRefusal.isEmpty()
+        ? QString("echo '%1'; exit 1")
+              .arg(QString::fromUtf8(QJsonDocument(QJsonObject{{"ok", false}, {"error", signinRefusal},
+                                                               {"reason", signinRefused}})
+                                         .toJson(QJsonDocument::Compact)))
         : "echo '{\"link\":\"http://127.0.0.1:53682/auth?state=k3Jv9QxT2mWb7LpA\"}'; exec sleep 30";
     // Settings and the cloud's folders: made up, never this machine's.
     const QJsonObject settings{{"ok", true}, {"error", ""}, {"folder", "/home/someone/Drive"}, {"remote", "gdrive:"},
@@ -388,6 +425,10 @@ esac
                 "case \"$1\" in\n"
                 "  settings) if [ \"$2\" = --json ]; then %5cat '%4/settings.json'; else echo '{\"ok\":true,\"error\":\"\",\"fixStarted\":false}'; fi; exit 0 ;;\n"
                 "  accounts) echo '%6'; exit %7 ;;\n"
+                // "identity --json", the check a Backend starts once on a held
+                // account: made up, it checks nothing and leaves the hold.
+                "  identity) echo '{\"ok\":false,\"error\":\"DriveSync still holds this account and did not check it now: "
+                "the harness checks nothing\",\"identity\":\"skipped\",\"held\":true}'; exit 1 ;;\n"
                 "  folders) case \" $* \" in *\" -- \"*) for last in \"$@\"; do :; done; cat \"%4/folders-$last.json\" 2>/dev/null || echo '{\"ok\":true,\"error\":\"\",\"folders\":[]}' ;; *) cat '%4/folders-root.json' ;; esac; exit 0 ;;\n"
                 "esac\n"
                 "cat '%1' 2>/dev/null\n")

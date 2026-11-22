@@ -56,6 +56,8 @@ QString moveBlocker(const AccountRoots &roots, const TakeoverPaths &tools);
 MoveOutcome moveToAccounts(const AccountRoots &roots, const TakeoverPaths &tools);
 
 // "drive-sync accounts [--migrate] [--json]": the mode, each account's id,
-// label and folder, and whether the move can go; --migrate runs it first.
+// label, folder and what it knows of its identity (identityStatus: stored,
+// not stored yet with the last try's error and time, or not read yet; never
+// the id), and whether the move can go; --migrate runs it first.
 int runAccountsCommand(const QStringList &arguments, const AccountRoots &roots, const TakeoverPaths &tools,
                        QTextStream &out, QTextStream &err);

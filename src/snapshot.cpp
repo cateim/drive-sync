@@ -77,6 +77,11 @@ Snapshot buildSnapshot(const SnapshotSources &src) {
     in.conflicts = src.conflicts;
     in.oldDriveSync = src.oldDriveSync;
     in.oldDriveSyncHold = src.oldDriveSyncHold;
+    if (src.hold.present) {
+        in.heldCause = src.hold.cause;
+        in.heldReason = src.hold.reason;
+        in.holdLive = src.hold.live;
+    }
     if (src.fixPresent) {
         in.fixStep = src.fix.step;
         in.fixError = src.fix.error;
@@ -102,10 +107,12 @@ Snapshot buildSnapshot(const SnapshotSources &src) {
     // A run started while paused would only be skipped by run-condition; one
     // after the pause ended runs and clears the mark. drive-sync run refuses
     // a config it cannot read, so that is no run to offer either, and
-    // run-condition skips every tick while the move's journal is there.
+    // run-condition skips every tick while the move's journal is there. No
+    // run is offered while an identity hold is there, a sign-in's live one
+    // included.
     s.canSyncNow = src.systemctlWorks && in.serviceLoad == "loaded" && !serviceBusy && !running && !src.resyncRunning
                    && !(paused && !pauseEnded(src.pause, now)) && !src.fixPresent && src.configError.isEmpty()
-                   && !src.moving;
+                   && !src.moving && !src.hold.present;
     if (lastFinished) {
         s.lastRunStart = lastFinished->start;
         s.lastRunEnd = lastFinished->end;
@@ -170,7 +177,7 @@ QJsonObject accountToJson(const Snapshot &s, const BackendPaths &account, const 
 
 QString toneFor(const QString &status) {
     static const QStringList errors{"failed", "timerOff", "unavailable", "notLoaded",
-                                    "noLog", "noDrive", "fixFailed", "configError"};
+                                    "noLog", "noDrive", "fixFailed", "configError", "accountHeld"};
     static const QStringList warnings{"interrupted", "skipped", "paused", "stale", "noRuns", "conflicts", "fixWaiting"};
     if (errors.contains(status))
         return "error";

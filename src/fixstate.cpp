@@ -7,6 +7,7 @@
 #include <QJsonObject>
 #include <QSaveFile>
 #include <QTimeZone>
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -120,7 +121,17 @@ FixLock::FixLock(const QString &appState, bool wait) {
     if (!QDir().mkpath(appState))
         return;
     m_fd = ::open(QFile::encodeName(appState + "/fix.lock").constData(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (m_fd >= 0 && ::flock(m_fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB) != 0) {
+    if (m_fd < 0)
+        return;
+    // A signal caught by a handler without SA_RESTART (signin's, which must
+    // interrupt the wait for rclone) ends a blocking flock with EINTR. The
+    // wait goes on then: giving up would leave held() false, which writers
+    // take for a lock file that cannot be opened and go on without it.
+    int locked;
+    do
+        locked = ::flock(m_fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB);
+    while (locked != 0 && errno == EINTR);
+    if (locked != 0) {
         ::close(m_fd);
         m_fd = -1;
     }

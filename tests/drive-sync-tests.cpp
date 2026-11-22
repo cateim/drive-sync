@@ -32,10 +32,12 @@
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "accountlist.h"
 #include "accountmove.h"
+#include "accountrecord.h"
 #include "accounts.h"
 #include "backend.h"
 #include "blockeddeletes.h"
@@ -48,11 +50,13 @@
 #include "filtereditor.h"
 #include "filterrules.h"
 #include "fixstate.h"
+#include "identity.h"
 #include "listingdiff.h"
 #include "localtree.h"
 #include "machineguard.h"
 #include "notifier.h"
 #include "oauthclient.h"
+#include "ownclient.h"
 #include "pausestate.h"
 #include "pluginsetup.h"
 #include "settingscommand.h"
@@ -785,7 +789,21 @@ OAuthClient fakeClient() {
 // dir steer it: remotes (what listremotes prints), dump (config dump),
 // version (the version line), create-exit, update-exit, lsjson-exit,
 // lsjson-fails-once, create-hangs (create waits until killed), create-notice
-// (printed on stderr first), create-stderr (printed on a failed create).
+// (printed on stderr first), create-stderr (printed on a failed create); and
+// for the identity's "-vv lsjson", vv-stderr (printed on stderr), vv-exit and
+// vv-hangs, while vv-env records four variables it was given. For a sign-in
+// again (step 5.3, Task 7): update-hangs (the update waits until killed),
+// update-stderr (printed on a failed update), update-dump (copied over dump
+// when the update ends with 0, or whatever it
+// ends with when update-dump-always exists: the token Google gave), and
+// dump-shared (what a config dump with no --config prints, when it exists).
+// With hold-path naming a hold file, each call appends its first two
+// arguments and that file's bytes (or "none") to hold-seen.log, and the
+// update copies the file to hold-during-flow. With vv-hold-to naming a hold
+// file (step 5.3, Task 8), the -vv listing copies vv-hold over it, or
+// removes it when there is no vv-hold: a hold written during a retry's read.
+// With on-call.sh (step 5.3, Task 9), each call sources it first, with the
+// call's arguments, so a test can look at files while rclone would run.
 // The file after config_template_file is copied to page-seen.html, and its
 // mode to page-mode, while the call runs.
 QString fakeSignInRclone(const QString &dir) {
@@ -793,6 +811,10 @@ QString fakeSignInRclone(const QString &dir) {
     write(path, QString(R"sh(#!/bin/sh
 for a in "$@"; do printf '%s\t' "$a"; done >> '%1/rclone-calls.log'
 echo >> '%1/rclone-calls.log'
+[ -f '%1/on-call.sh' ] && . '%1/on-call.sh'
+if [ -f '%1/hold-path' ]; then
+  { printf '%s %s\t' "$1" "$2"; cat "$(cat '%1/hold-path')" 2>/dev/null || printf none; echo; } >> '%1/hold-seen.log'
+fi
 prev=
 for a in "$@"; do
   if [ "$prev" = config_template_file ]; then cp "$a" '%1/page-seen.html'; stat -c %a "$a" > '%1/page-mode'; fi
@@ -807,8 +829,20 @@ case "$1 $2" in
     code=$(cat '%1/create-exit' 2>/dev/null || echo 0)
     [ "$code" = 0 ] || cat '%1/create-stderr' >&2 2>/dev/null
     exit "$code" ;;
-  "config update") exit "$(cat '%1/update-exit' 2>/dev/null || echo 0)" ;;
-  "config dump") cat '%1/dump' 2>/dev/null || echo '{}' ;;
+  "config update")
+    [ -f '%1/hold-path' ] && cp "$(cat '%1/hold-path')" '%1/hold-during-flow' 2>/dev/null
+    [ -f '%1/update-hangs' ] && exec sleep 5
+    code=$(cat '%1/update-exit' 2>/dev/null || echo 0)
+    [ "$code" = 0 ] || cat '%1/update-stderr' >&2 2>/dev/null
+    if [ -f '%1/update-dump' ] && { [ "$code" = 0 ] || [ -f '%1/update-dump-always' ]; }; then
+      cp '%1/update-dump' '%1/dump'
+    fi
+    exit "$code" ;;
+  "config dump")
+    case " $* " in
+      *" --config "*) cat '%1/dump' 2>/dev/null || echo '{}' ;;
+      *) if [ -f '%1/dump-shared' ]; then cat '%1/dump-shared'; else cat '%1/dump' 2>/dev/null || echo '{}'; fi ;;
+    esac ;;
   "config delete") exit 0 ;;
   "lsf "*)
     if [ -f '%1/lsf-refuses' ]; then
@@ -820,6 +854,15 @@ case "$1 $2" in
     echo '[]'
     if [ -f '%1/lsjson-fails-once' ]; then rm '%1/lsjson-fails-once'; exit 1; fi
     exit "$(cat '%1/lsjson-exit' 2>/dev/null || echo 0)" ;;
+  "-vv lsjson")
+    echo "${RCLONE_DUMP-unset} ${RCLONE_LOG_FILE-unset} ${JOURNAL_STREAM-unset} ${RCLONE_DRIVE_TOKEN_URL-unset}" > '%1/vv-env'
+    [ -f '%1/vv-hangs' ] && exec sleep 5
+    if [ -f '%1/vv-hold-to' ]; then
+      if [ -f '%1/vv-hold' ]; then cp '%1/vv-hold' "$(cat '%1/vv-hold-to')"; else rm -f "$(cat '%1/vv-hold-to')"; fi
+    fi
+    echo '[{"Path":"Private folder","Name":"Private folder","IsDir":true}]'
+    cat '%1/vv-stderr' >&2 2>/dev/null
+    exit "$(cat '%1/vv-exit' 2>/dev/null || echo 0)" ;;
 esac
 exit 0
 )sh").arg(dir).toUtf8());
@@ -877,6 +920,42 @@ QStringList leftoverPages() {
     return QDir(QDir::tempPath()).entryList({"drive-sync-signin-*"}, QDir::Files | QDir::Hidden);
 }
 
+// rclone's sign-in port. rclone exits at once when another process holds
+// it, which a case that plays the browser would only see as an empty page.
+constexpr quint16 kRcloneSignInPort = 53682;
+constexpr char kRclonePortBusy[] = "port 53682 is in use by another process; the real-rclone sign-in cases need it free";
+
+// Whether rclone could listen on its sign-in port now. Bound as Go binds a
+// listener, with SO_REUSEADDR, so a connection an earlier case left in
+// TIME_WAIT does not count, only a socket listening there. Never listens.
+bool rclonePortFree() {
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return false;
+    const int on = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    sockaddr_in address {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(kRcloneSignInPort);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const bool bound = ::bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof address) == 0;
+    ::close(fd);
+    return bound;
+}
+
+// Waits up to waitMs for the port to come free (a process that is just
+// ending), so a case fails with kRclonePortBusy instead of an empty page.
+bool waitForRclonePort(int waitMs = 5000) {
+    QElapsedTimer clock;
+    clock.start();
+    while (!rclonePortFree()) {
+        if (clock.elapsed() >= waitMs)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return true;
+}
+
 // One HTTP/1.0 GET of target on rclone's sign-in port, as the browser makes
 // it when Google sends it back; the body of the answer, or nothing.
 QByteArray getFromRclonePort(const QByteArray &target) {
@@ -906,6 +985,55 @@ QByteArray getFromRclonePort(const QByteArray &target) {
         ::close(fd);
         const qsizetype body = answer.indexOf("\r\n\r\n");
         return body < 0 ? QByteArray() : answer.mid(body + 4);
+    }
+    return {};
+}
+
+// One HTTP/1.0 GET of target on rclone's sign-in port, the whole answer,
+// headers included (a redirect says where in its Location), or nothing.
+QByteArray answerFromRclonePort(const QByteArray &target) {
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0)
+            return {};
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(53682);
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (::connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof address) != 0) {
+            ::close(fd);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
+        const QByteArray request = "GET " + target + " HTTP/1.0\r\nHost: 127.0.0.1:53682\r\n\r\n";
+        if (::send(fd, request.constData(), request.size(), 0) != request.size()) {
+            ::close(fd);
+            return {};
+        }
+        QByteArray answer;
+        char buffer[4096];
+        ssize_t got;
+        while ((got = ::recv(fd, buffer, sizeof buffer, 0)) > 0)
+            answer.append(buffer, got);
+        ::close(fd);
+        return answer;
+    }
+    return {};
+}
+
+// The arguments of a running rclone whose command line holds piece (its
+// /proc cmdline, NUL separated), or nothing: what argv shows anyone on the
+// machine while it runs.
+QByteArray processArguments(const QByteArray &piece) {
+    for (const QString &entry : QDir("/proc").entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        bool number = false;
+        entry.toInt(&number);
+        if (!number)
+            continue;
+        const QByteArray cmdline = readBytes("/proc/" + entry + "/cmdline");
+        if (QFileInfo(QString::fromLocal8Bit(cmdline.left(cmdline.indexOf('\0')))).fileName() == "rclone"
+            && cmdline.contains(piece))
+            return cmdline;
     }
     return {};
 }
@@ -1281,6 +1409,216 @@ bool makeLabelledAccount(const AccountRoots &roots, const QString &dir, const QS
     return writeAccountConfig(config, folder, log);
 }
 
+// account1 in the accounts layout under accountRoots(dir), its config naming
+// remote with flags, and its paths as the resolver gives them (empty paths
+// when it cannot be made).
+BackendPaths recordAccount(const QString &dir, const QString &remote = "gdrive:", const QStringList &flags = {}) {
+    const AccountRoots roots = accountRoots(dir);
+    const QString folder = roots.configRoot + "/accounts/account1";
+    const QString state = roots.stateRoot + "/accounts/account1";
+    SyncConfig config;
+    config.remote = remote;
+    config.localPath = dir + "/Drive";
+    config.workDir = state + "/bisync";
+    config.filtersFile = folder + "/filters.txt";
+    config.logFile = state + "/drive-sync.log";
+    config.rcloneFlags = flags;
+    QString error;
+    if (!QDir().mkpath(folder) || !saveSyncConfig(folder + "/config.json", config, &error))
+        return {};
+    const AccountSet set = resolveAccounts(roots);
+    return set.accounts.isEmpty() ? BackendPaths() : set.accounts.first();
+}
+
+// The record's tools over the fake rclone of the sign-in tests, whose
+// "config dump" prints dir/dump, with the made-up client as the shipped one.
+RecordTools recordTools(const QString &dir) {
+    RecordTools tools;
+    tools.rclone = fakeSignInRclone(dir);
+    tools.shipped = fakeClient();
+    return tools;
+}
+
+// What the fake rclone's "config dump" prints: sections by remote name.
+bool writeDump(const QString &dir, const QJsonObject &sections) {
+    return write(dir + "/dump", QJsonDocument(sections).toJson(QJsonDocument::Compact));
+}
+
+// A section DriveSync made with the shipped client and signed in, with a
+// made-up token, as config dump prints it.
+QJsonObject shippedSection() {
+    const OAuthClient client = fakeClient();
+    const QJsonObject token{{"access_token", "ya29.made-up-access-token"},
+                            {"refresh_token", "1//made-up-refresh-token"},
+                            {"expiry", "2026-11-21T12:00:00Z"}};
+    return {{"type", "drive"},
+            {"client_id", client.id},
+            {"client_secret", client.secret},
+            {"scope", "drive"},
+            {"token", QString::fromUtf8(QJsonDocument(token).toJson(QJsonDocument::Compact))},
+            {"team_drive", ""}};
+}
+
+// The identity read's tools over the fake rclone of the sign-in tests, with
+// the made-up client as the one to scrub.
+IdentityTools identityTools(const QString &dir) {
+    IdentityTools tools;
+    tools.rclone = fakeSignInRclone(dir);
+    tools.scrub = fakeClient();
+    return tools;
+}
+
+// rclone 1.75.2's -vv line with the My Drive root id, as it printed it on
+// 2026-11-21, with a made-up id.
+QByteArray rootIdLine(const QByteArray &id, const QByteArray &time = "2026/11/21 16:05:37") {
+    return time + " DEBUG : Google drive root '': 'root_folder_id = " + id
+           + "' - save this in the config to speed up startup\n";
+}
+
+// The made-up My Drive root id of the first read's tests (19 characters,
+// as rclone printed both real ones on 2026-11-21).
+constexpr char kMadeUpRootId[] = "0AMadeUpRootId12345";
+
+// account1 in the accounts layout under accountRoots(dir), syncing gdrive:
+// from its own rclone.conf (dir/own.conf) with a bisync flag beside the
+// --config, and the first read's tools over the fake rclone of the sign-in
+// tests: its config dump prints shippedSection() as gdrive, and its -vv
+// listing prints the made-up root id line and ends well.
+struct IdentityAccount {
+    BackendPaths paths;
+    NotifyIdentityTools tools;
+    QString rcloneConf;
+};
+
+IdentityAccount identityAccount(const QString &dir) {
+    IdentityAccount account;
+    account.rcloneConf = dir + "/own.conf";
+    account.paths = recordAccount(dir, "gdrive:", {"--resilient", "--config", account.rcloneConf});
+    account.tools.record = recordTools(dir);
+    account.tools.identity = identityTools(dir);
+    writeDump(dir, QJsonObject{{"gdrive", shippedSection()}});
+    write(dir + "/vv-stderr", rootIdLine(kMadeUpRootId));
+    return account;
+}
+
+// How many -vv listings, the identity's reads, the fake rclone was asked for.
+int identityReads(const QString &dir) {
+    int reads = 0;
+    for (const QStringList &call : rcloneCalls(dir))
+        reads += call.value(0) == "-vv" ? 1 : 0;
+    return reads;
+}
+
+// A try file under appState as identityAfterRun writes one.
+bool writeIdentityTry(const QString &appState, const QJsonObject &object) {
+    return QDir().mkpath(appState)
+           && write(identityReadPath(appState), QJsonDocument(object).toJson(QJsonDocument::Compact));
+}
+
+// shippedSection() after a sign-in again: the same client with the new
+// made-up token Google gave.
+QJsonObject signedInAgainSection() {
+    QJsonObject section = shippedSection();
+    const QJsonObject token{{"access_token", "ya29.made-up-new-access-token"},
+                            {"refresh_token", "1//made-up-new-refresh-token"},
+                            {"expiry", "2026-11-21T13:00:00Z"}};
+    section.insert("token", QString::fromUtf8(QJsonDocument(token).toJson(QJsonDocument::Compact)));
+    return section;
+}
+
+// account1 in the accounts layout, ready to sign in again (step 5.3, Task
+// 7): identityAccount's gdrive remote in its own rclone.conf, a record that
+// holds storedId (an empty field for "", no record at all for null), and the
+// sign-in's tools over the same fake rclone. The update gives the new token
+// (update-dump), the read after it prints kMadeUpRootId unless the test
+// writes another vv-stderr, and every call records the hold (hold-path).
+struct SignInAccount {
+    BackendPaths paths;
+    SignInTools tools;
+    QString rcloneConf;
+};
+
+SignInAccount signInAccount(const QString &dir, const char *storedId = kMadeUpRootId) {
+    SignInAccount account;
+    const IdentityAccount base = identityAccount(dir);
+    account.paths = base.paths;
+    account.rcloneConf = base.rcloneConf;
+    account.tools = signInTools(dir);
+    account.tools.identityLockWaitMs = 2000;
+    write(dir + "/update-dump",
+          QJsonDocument(QJsonObject{{"gdrive", signedInAgainSection()}}).toJson(QJsonDocument::Compact));
+    write(dir + "/hold-path", identityHoldPath(account.paths.appState).toUtf8());
+    if (storedId) {
+        AccountRecord record;
+        record.remote = "gdrive";
+        record.rcloneConfig = account.rcloneConf;
+        record.madeByDriveSync = true;
+        record.client = "shipped";
+        record.driveRootId = storedId;
+        QString error;
+        writeAccountRecord(account.paths.accountRecord, record, &error);
+    }
+    return account;
+}
+
+// The answer "signin --json" printed last.
+QJsonObject signInAnswer(const CommandResult &result) {
+    const QStringList lines = result.out.split('\n', Qt::SkipEmptyParts);
+    return QJsonDocument::fromJson(lines.value(lines.size() - 1).toUtf8()).object();
+}
+
+// Whether the fake rclone was called with arguments starting so.
+bool rcloneAsked(const QString &dir, const QStringList &start) {
+    for (const QStringList &call : rcloneCalls(dir))
+        if (call.mid(0, start.size()) == start)
+            return true;
+    return false;
+}
+
+// What the account's run-condition answers now.
+int runConditionOf(const BackendPaths &paths) {
+    QString error;
+    const auto config = loadSyncConfig(paths.config, &error);
+    return config ? runConditionCommand(paths, *config, QDateTime::currentDateTimeUtc()) : -1;
+}
+
+// What hold-seen.log recorded: each call's first two arguments, and the
+// hold file's bytes at that moment ("none" when there was none).
+QList<QPair<QString, QByteArray>> holdsSeen(const QString &dir) {
+    QList<QPair<QString, QByteArray>> seen;
+    for (const QByteArray &line : readBytes(dir + "/hold-seen.log").split('\n')) {
+        const qsizetype tab = line.indexOf('\t');
+        if (tab >= 0)
+            seen << qMakePair(QString::fromUtf8(line.left(tab)), line.mid(tab + 1));
+    }
+    return seen;
+}
+
+// "drive-sync signin" with a SIGTERM sent to this process, as the window's
+// Cancel sends it, once the fake rclone's browser flow has begun (it writes
+// dir/hold-during-flow first), or after 5 s at most. The test's own handler
+// takes a signal the command did not, so a missing handler fails the test
+// instead of killing the suite.
+CommandResult signInStoppedInTheFlow(const BackendPaths &paths, const SignInTools &tools, const QString &dir,
+                                     const QStringList &arguments = {"--json"}) {
+    QFile::remove(dir + "/hold-during-flow");
+    struct sigaction mine {}, previous {};
+    mine.sa_handler = [](int) {};
+    sigemptyset(&mine.sa_mask);
+    sigaction(SIGTERM, &mine, &previous);
+    std::thread window([dir] {
+        QDeadlineTimer deadline(5000);
+        while (!QFile::exists(dir + "/hold-during-flow") && !deadline.hasExpired())
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        ::kill(::getpid(), SIGTERM);
+    });
+    const CommandResult result = signInCommand(paths, tools, arguments);
+    window.join();
+    sigaction(SIGTERM, &previous, nullptr);
+    return result;
+}
+
 // The window's accounts over roots (Task 8 of step 5.2): each Backend made
 // as main makes one, minus the old drive-sync check, which tests never give.
 std::unique_ptr<AccountList> accountListOver(const AccountRoots &roots) {
@@ -1294,6 +1632,157 @@ Backend *backendOf(const AccountList &list, const QString &id) {
         if (backend->accountId() == id)
             return backend;
     return nullptr;
+}
+
+// account1 held for its identity (step 5.3, Task 8): signInAccount's
+// account (its record holds storedId, its read prints kMadeUpRootId) with
+// hold written when it has a cause, and the retry's tools over the same
+// fake rclone.
+struct HeldAccount {
+    BackendPaths paths;
+    RecordTools record;
+    IdentityTools identity;
+    QString rcloneConf;
+};
+
+HeldAccount heldAccount(const QString &dir, const IdentityHold &hold, const char *storedId = kMadeUpRootId) {
+    const SignInAccount base = signInAccount(dir, storedId);
+    HeldAccount account{base.paths, recordTools(dir), identityTools(dir), base.rcloneConf};
+    QString error;
+    if (!hold.cause.isEmpty())
+        writeIdentityHold(account.paths.appState, hold, &error);
+    return account;
+}
+
+// "drive-sync identity <arguments>" over the held account's paths and tools.
+CommandResult identityCommand(const BackendPaths &paths, const RecordTools &record, const IdentityTools &identity,
+                              const QStringList &arguments) {
+    CommandResult result;
+    QTextStream out(&result.out);
+    QTextStream err(&result.err);
+    result.code = runIdentityCommand(arguments, paths, record, identity, out, err);
+    out.flush();
+    err.flush();
+    return result;
+}
+
+CommandResult identityCommand(const HeldAccount &a, const QStringList &arguments) {
+    return identityCommand(a.paths, a.record, a.identity, arguments);
+}
+
+// A time with whole seconds, as a hold file keeps it.
+QDateTime wholeSeconds(const QDateTime &when) { return QDateTime::fromSecsSinceEpoch(when.toSecsSinceEpoch(), QTimeZone::UTC); }
+
+// A made-up client of the user's own (step 5.3, Task 9), shaped as Google's
+// are, so it passes the strict check; never a real one.
+OAuthClient ownClient() {
+    return {"123456789012-madeupownclient0123456789abcdef.apps.googleusercontent.com", "GOCSPX-madeUpOwnSecret_0123"};
+}
+
+// The client as the two fields give it.
+QByteArray ownClientFields(const OAuthClient &client = ownClient()) {
+    return QJsonDocument(QJsonObject{{"clientId", client.id}, {"clientSecret", client.secret}}).toJson(QJsonDocument::Compact);
+}
+
+// The client as the file Google downloads for a Desktop app client.
+QByteArray googleClientFile(const OAuthClient &client = ownClient(), const QString &kind = "installed") {
+    const QJsonObject inner{{"client_id", client.id},
+                            {"project_id", "made-up-project"},
+                            {"auth_uri", "https://accounts.google.com/o/oauth2/auth"},
+                            {"token_uri", "https://oauth2.googleapis.com/token"},
+                            {"client_secret", client.secret},
+                            {"redirect_uris", QJsonArray{"http://localhost"}}};
+    return QJsonDocument(QJsonObject{{kind, inner}}).toJson();
+}
+
+// A machine with no account yet (accounts mode, nothing under config/)
+// inside dir, ready for "signin --new --own-client": the view with no
+// account, and the sign-in tools over the fake rclone with stdin holding
+// input (how many times it was read goes to *reads). The fake's dump prints
+// the new remote signed in with the own client, and its -vv listing the
+// made-up root id.
+struct NewAccountHome {
+    AccountRoots roots;
+    BackendPaths paths;
+    SignInTools tools;
+    QString folder;      // config/accounts/account1
+    QString rcloneConf;  // its rclone.conf
+    QString record;      // its account.json
+    std::shared_ptr<int> reads = std::make_shared<int>(0);
+};
+
+QJsonObject ownSection(const OAuthClient &client = ownClient()) {
+    const QJsonObject token{{"access_token", "ya29.made-up-own-access-token"},
+                            {"refresh_token", "1//made-up-own-refresh-token"},
+                            {"expiry", "2026-11-22T12:00:00Z"}};
+    return {{"type", "drive"},
+            {"client_id", client.id},
+            {"client_secret", client.secret},
+            {"scope", "drive"},
+            {"token", QString::fromUtf8(QJsonDocument(token).toJson(QJsonDocument::Compact))},
+            {"team_drive", ""}};
+}
+
+NewAccountHome newAccountHome(const QString &dir, const QByteArray &input = ownClientFields()) {
+    NewAccountHome h;
+    h.roots = accountRoots(dir);
+    h.paths = noAccountPaths(h.roots);
+    h.tools = signInTools(dir);
+    const std::shared_ptr<int> reads = h.reads;
+    h.tools.readStdin = [input, reads](qint64 limit) {
+        ++*reads;
+        return input.left(limit);
+    };
+    h.folder = h.roots.configRoot + "/accounts/account1";
+    h.rcloneConf = h.folder + "/rclone.conf";
+    h.record = h.folder + "/account.json";
+    writeDump(dir, QJsonObject{{"drive-sync-account1", ownSection()}});
+    write(dir + "/vv-stderr", rootIdLine(kMadeUpRootId));
+    return h;
+}
+
+CommandResult signInNew(const NewAccountHome &h, const QStringList &extra = {"--json"}) {
+    return signInCommand(h.paths, h.tools, QStringList{"--new", "--own-client"} + extra);
+}
+
+// "drive-sync signin <arguments>" as main runs it, --account and the choice
+// of account included, over roots.
+CommandResult signInThroughDispatch(const AccountRoots &roots, const SignInTools &tools, const QStringList &arguments) {
+    CommandResult result;
+    QTextStream out(&result.out);
+    QTextStream err(&result.err);
+    result.code = dispatchToAccounts("signin", arguments, resolveAccounts(roots), roots, out, err,
+                                     [&](const QStringList &rest, const QList<BackendPaths> &accounts) {
+                                         return runSignInCommand(rest, accounts.first(), tools, out, err);
+                                     });
+    out.flush();
+    err.flush();
+    return result;
+}
+
+// Every file under root, but the one named except, that holds text.
+QStringList filesHolding(const QString &root, const QByteArray &text, const QString &except = QString()) {
+    QStringList found;
+    QDirIterator it(root, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString file = it.next();
+        if (file != except && readBytes(file).contains(text))
+            found << file;
+    }
+    return found;
+}
+
+// The mode of path in octal, as stat -c %a prints it.
+QString octalMode(const QString &path) {
+    struct stat info {};
+    return ::stat(QFile::encodeName(path).constData(), &info) == 0 ? QString::number(info.st_mode & 07777, 8) : QString();
+}
+
+// The four lines DriveSync writes for the own client.
+QByteArray ownClientConf(const QString &remote = "drive-sync-account1", const OAuthClient &client = ownClient()) {
+    return QString("[%1]\ntype = drive\nclient_id = %2\nclient_secret = %3\nscope = drive\n")
+        .arg(remote, client.id, client.secret)
+        .toUtf8();
 }
 
 struct StatusAnswer {
@@ -1322,6 +1811,72 @@ QString openRun(const QDateTime &start) {
 bool fakeProcess(const QString &proc, int pid, const QString &name) {
     const QString folder = QString("%1/%2").arg(proc).arg(pid);
     return QDir().mkpath(folder) && write(folder + "/cmdline", QByteArray("/usr/bin/") + name.toUtf8() + '\0' + "status");
+}
+
+// A fake /proc entry for pid running program with command as its first
+// argument, by default "drive-sync signin --account account1 --json", the
+// sign-in again the window starts.
+bool fakeSignInProcess(const QString &proc, int pid, const QByteArray &program = "/usr/bin/drive-sync",
+                       const QByteArray &command = "signin") {
+    const QString folder = QString("%1/%2").arg(proc).arg(pid);
+    QByteArray cmdline = program + '\0' + command + '\0';
+    cmdline += QByteArray("--account") + '\0' + "account1" + '\0' + "--json" + '\0';
+    return QDir().mkpath(folder) && write(folder + "/cmdline", cmdline);
+}
+
+// An identity hold of cause since then, with reason and pid as given.
+IdentityHold identityHold(const QString &cause, const QDateTime &since, const QString &reason = QString(),
+                          qint64 pid = 0) {
+    IdentityHold hold;
+    hold.cause = cause;
+    hold.since = since;
+    hold.reason = reason;
+    hold.pid = pid;
+    return hold;
+}
+
+// One of the holds every held command is tried with (step 5.3, Task 5),
+// with the exact refusal it must give.
+struct HoldCase {
+    QString name;
+    IdentityHold hold;
+    QString refusal;
+};
+
+// Each cause, a pending hold whose sign-in still runs (pid 4242, faked under
+// proc) and one whose sign-in is gone (pid 4343, nothing under proc), all
+// begun a minute before now.
+QList<HoldCase> holdCases(const QString &proc, const QDateTime &now) {
+    fakeSignInProcess(proc, 4242);
+    const QDateTime since = now.addSecs(-60);
+    const QString reason = "rclone did not answer within 40 s";
+    const QString unchecked = "DriveSync holds this account: it could not check which Google account the sign-in returned: ";
+    return {{"otherAccount", identityHold("otherAccount", since),
+             "DriveSync holds this account: the last sign-in returned another Google account; sign in again with the "
+             "right one"},
+            {"unchecked", identityHold("unchecked", since, reason), unchecked + reason},
+            {"live pending", identityHold("pending", since, QString(), 4242), "a sign-in is under way"},
+            {"dead pending", identityHold("pending", since, QString(), 4343), unchecked + kSignInStoppedReason}};
+}
+
+// Empty when the hold under appState reads as an unchecked one that is not
+// live and that an otherwise healthy snapshot shows as accountHeld, with
+// its reason as the detail and no sync to start; else what differs. *reason
+// gets the reason it read.
+QString uncheckedHoldProblem(const QString &appState, const QString &proc, const QDateTime &now, QString *reason) {
+    const IdentityHold read = readIdentityHold(appState, proc, now);
+    *reason = read.reason;
+    if (!read.present || read.cause != "unchecked" || read.live)
+        return QString("read present %1, cause %2, live %3").arg(read.present).arg(read.cause).arg(read.live);
+    SnapshotSources src = idleSources(successfulRun(now.toLocalTime().addSecs(-600), 60), now);
+    src.hold = read;
+    const Snapshot s = buildSnapshot(src);
+    if (s.summary.status != "accountHeld" || s.summary.causeKind != "unchecked" || s.summary.causeDetail != read.reason
+        || s.canSyncNow)
+        return QString("snapshot %1, %2, %3, canSyncNow %4")
+            .arg(s.summary.status, s.summary.causeKind, s.summary.causeDetail)
+            .arg(s.canSyncNow);
+    return QString();
 }
 
 // Step 5.1, the move: a systemctl that records every call in calls.log and
@@ -3776,6 +4331,93 @@ private slots:
         QCOMPARE(runSyncCommand({}, {live}, o, e), 0);
     }
 
+    // signin's SIGTERM handler has no SA_RESTART, since it must interrupt
+    // the wait for rclone, so a blocking flock taken under it returns EINTR.
+    // A writer that waited for the account's lock through such a signal
+    // holds it afterwards, never going on without it (review fix 5). The
+    // identity lock's wait comes out held, and the takeover lock held or
+    // refused; neither proceeds unlocked.
+    void locksSurviveASignalWhileTheyWait()
+    {
+        struct sigaction handler {};
+        handler.sa_handler = [](int) {};
+        sigemptyset(&handler.sa_mask);
+        handler.sa_flags = 0;  // as signin's StopOnSignal: no SA_RESTART
+        struct sigaction previous {};
+        QVERIFY(::sigaction(SIGTERM, &handler, &previous) == 0);
+        const auto restore = qScopeGuard([&previous] { ::sigaction(SIGTERM, &previous, nullptr); });
+
+        // Another descriptor's flock on path, as another process holds it.
+        const auto holdLock = [](const QString &path, bool folder) {
+            const int fd = folder ? ::open(QFile::encodeName(path).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                                  : ::open(QFile::encodeName(path).constData(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+            if (fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+                ::close(fd);
+                return -1;
+            }
+            return fd;
+        };
+        // take() in a thread that gets SIGTERM every 50 ms while it waits,
+        // the holder let go only after the signals: what take() answered,
+        // and whether it came back before the holder let go.
+        struct Waited {
+            bool answer = false;
+            bool early = false;
+        };
+        const auto waitThroughSignals = [](int holder, const std::function<bool()> &take) {
+            std::atomic<bool> released{false};
+            std::atomic<bool> done{false};
+            Waited waited;
+            std::thread waiter([&] {
+                waited.answer = take();
+                waited.early = !released;
+                done = true;
+            });
+            for (int i = 0; i < 8 && !done; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                ::pthread_kill(waiter.native_handle(), SIGTERM);
+            }
+            released = true;
+            ::close(holder);
+            waiter.join();
+            return waited;
+        };
+
+        QTemporaryDir dir;
+        const QString appState = dir.filePath("app/accounts/account1");
+        QVERIFY(QDir().mkpath(appState));
+        int holder = holdLock(appState + "/fix.lock", false);
+        QVERIFY(holder >= 0);
+        Waited waited = waitThroughSignals(holder, [&] { return FixLock(appState).held(); });
+        QVERIFY2(!waited.early, "FixLock came back while another descriptor held fix.lock");
+        QVERIFY(waited.answer);
+
+        BackendPaths paths;
+        paths.appState = appState;
+        holder = holdLock(appState + "/fix.lock", false);
+        QVERIFY(holder >= 0);
+        waited = waitThroughSignals(holder, [&] {
+            const AccountWriteLock lock(paths);
+            return lock.held() && lock.refusal().isEmpty() && !lock.stale();
+        });
+        QVERIFY2(!waited.early, "AccountWriteLock went on while another descriptor held fix.lock");
+        QVERIFY(waited.answer);
+
+        holder = holdLock(appState + "/identity.lock", false);
+        QVERIFY(holder >= 0);
+        waited = waitThroughSignals(holder, [&] { return IdentityLock(appState, 5000).held(); });
+        QVERIFY(!waited.early);
+        QVERIFY(waited.answer);
+
+        const QString stateRoot = dir.filePath("app");
+        holder = holdLock(stateRoot, true);
+        QVERIFY(holder >= 0);
+        QString error;
+        waited = waitThroughSignals(holder, [&] { return takeTakeoverLock(stateRoot, &error); });
+        QVERIFY2(waited.answer ? !waited.early : !error.isEmpty(), qPrintable(error));
+        releaseTakeoverLock(stateRoot);
+    }
+
     // "drive-sync" is also a piece of drive-sync.sh, drive-sync-aviso and the
     // units' command lines, so the lock holder is told by the program's exact
     // name, never by a substring of its command line.
@@ -5358,8 +6000,12 @@ private slots:
         QVERIFY(catalog.open(QIODevice::ReadOnly));
         const QJsonObject strings = QJsonDocument::fromJson(catalog.readAll()).object();
         QVERIFY(strings.contains("%1 (%2)"));
-        const QStringList english = accountCardBareTitles();
-        QCOMPARE(english.size(), 14);
+        QCOMPARE(accountCardBareTitles().size(), 14);
+        // Step 5.3: the hold's three titles are per-account titles too, though
+        // never 5.1 ones, so they are not among the bare titles.
+        const QStringList english = accountCardBareTitles()
+                                    + QStringList{"Drive sync is held", "Drive sync is still held",
+                                                  "Drive sync is no longer held"};
         QStringList portuguese;
         for (const QString &title : english) {
             QVERIFY2(strings.value(title).isString(), qPrintable(title));
@@ -7281,6 +7927,70 @@ private slots:
         QVERIFY2(page.contains("lang=\"pt-BR&quot;&gt;&lt;x\""), page.constData());
     }
 
+    // The cases that run rclone's sign-in need its port: one held by another
+    // process is seen before rclone starts, and said, instead of an empty
+    // page (review fix 3). A connection left in TIME_WAIT is no holder,
+    // since rclone binds with SO_REUSEADDR as every Go listener does.
+    void rclonePortCheckSeesABusyPort()
+    {
+        QVERIFY2(waitForRclonePort(), kRclonePortBusy);
+        const auto listener = [] {
+            const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            const int on = 1;
+            ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+            sockaddr_in address {};
+            address.sin_family = AF_INET;
+            address.sin_port = htons(kRcloneSignInPort);
+            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof address) != 0
+                || ::listen(fd, 1) != 0) {
+                if (fd >= 0)
+                    ::close(fd);
+                return -1;
+            }
+            return fd;
+        };
+        int held = listener();
+        QVERIFY(held >= 0);
+        QVERIFY(!rclonePortFree());
+        QElapsedTimer clock;
+        clock.start();
+        QVERIFY(!waitForRclonePort(300));
+        QVERIFY(clock.elapsed() >= 300);
+        ::close(held);
+        QVERIFY(rclonePortFree());
+
+        // A holder that ends while the case waits.
+        held = listener();
+        QVERIFY(held >= 0);
+        std::thread ending([held] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            ::close(held);
+        });
+        const bool freed = waitForRclonePort(3000);
+        ending.join();
+        QVERIFY(freed);
+
+        // The port's side of a connection it closed first stays in
+        // TIME_WAIT for a minute: free for rclone, so free here.
+        held = listener();
+        QVERIFY(held >= 0);
+        const int client = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(kRcloneSignInPort);
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        QVERIFY(::connect(client, reinterpret_cast<sockaddr *>(&address), sizeof address) == 0);
+        const int accepted = ::accept(held, nullptr, nullptr);
+        QVERIFY(accepted >= 0);
+        ::close(accepted);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        ::close(client);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        ::close(held);
+        QVERIFY(rclonePortFree());
+    }
+
     // The real rclone serves the page in the user's language when Google
     // sends the browser back with a code, and the client never shows.
     void signinServesTheTranslatedPage()
@@ -7288,6 +7998,7 @@ private slots:
         const QString rclone = QStandardPaths::findExecutable("rclone");
         if (rclone.isEmpty())
             QSKIP("rclone is not installed");
+        QVERIFY2(waitForRclonePort(), kRclonePortBusy);
         QFile catalog(QString(SRCDIR) + "/../src/i18n/pt-BR.json");
         QVERIFY(catalog.open(QIODevice::ReadOnly));
         const QJsonObject strings = QJsonDocument::fromJson(catalog.readAll()).object();
@@ -7330,6 +8041,7 @@ private slots:
         const QString rclone = QStandardPaths::findExecutable("rclone");
         if (rclone.isEmpty())
             QSKIP("rclone is not installed");
+        QVERIFY2(waitForRclonePort(), kRclonePortBusy);
         QTemporaryDir dir;
         BackendPaths paths = controlPaths(dir.path(), true);
         paths.config = dir.filePath("config.json");
@@ -7353,6 +8065,4198 @@ private slots:
         QCOMPARE(served.result.code, 1);
         for (const QString &text : {served.result.out, served.result.err})
             QVERIFY2(!text.contains("fake-client") && !text.contains("fake-secret"), qPrintable(text));
+    }
+
+    // The My Drive root id comes only from one rclone -vv debug line, so its
+    // format string is pinned in the installed binary: an rclone that rewords
+    // it fails here instead of holding every account. A missing rclone fails
+    // too, since a guard that skips guards nothing.
+    void rcloneBinaryHoldsTheRootIdLine()
+    {
+        const QString rclone = QStandardPaths::findExecutable("rclone");
+        QVERIFY2(!rclone.isEmpty(), "rclone is not installed");
+        QFile binary(rclone);
+        QVERIFY2(binary.open(QIODevice::ReadOnly), qPrintable(binary.errorString()));
+        uchar *mapped = binary.map(0, binary.size());
+        QVERIFY2(mapped, qPrintable(binary.errorString()));
+        const QByteArray bytes = QByteArray::fromRawData(reinterpret_cast<const char *>(mapped), binary.size());
+        QVERIFY2(bytes.contains("'root_folder_id = %s' - save this in the config to speed up startup"),
+                 qPrintable(rclone + " no longer holds the root_folder_id line"));
+    }
+
+    // rclone's -vv line with the My Drive root id, as rclone 1.75.2 printed it
+    // on 2026-11-21 (the id made up, 19 characters like the real ones), among
+    // the other lines of a listing. Only the id comes out.
+    void parsesTheRootIdLine()
+    {
+        const QByteArray id = "0AMadeUpRootId12345";
+        QCOMPARE(id.size(), 19);
+        const QByteArray err =
+            "2026/11/21 16:05:36 DEBUG : rclone: Version \"v1.75.2\" starting with parameters [\"rclone\" \"-vv\"]\n"
+            "2026/11/21 16:05:36 DEBUG : Creating backend with remote \"gdrive:\"\n"
+            "2026/11/21 16:05:36 DEBUG : Using config file from \"/home/someone/.config/rclone/rclone.conf\"\n"
+            + rootIdLine(id)
+            + "2026/11/21 16:05:37 NOTICE: Google drive root '': a notice of no interest\n"
+              "2026/11/21 16:05:37 DEBUG : 4 go routines active\n";
+        QCOMPARE(parseRootFolderId(err), QString(id));
+        // A line ending in CRLF, rclone's microseconds, and no date at all.
+        QCOMPARE(parseRootFolderId(QByteArray(rootIdLine(id)).replace("\n", "\r\n")), QString(id));
+        QCOMPARE(parseRootFolderId(rootIdLine(id, "2026/11/21 16:05:37.123456")), QString(id));
+        QCOMPARE(parseRootFolderId(rootIdLine(id).mid(20)), QString(id));
+        QVERIFY(rootIdLine(id).mid(20).startsWith("DEBUG : "));
+        QVERIFY(parseRootFolderId(QByteArray()).isEmpty());
+        QVERIFY(parseRootFolderId(err.left(err.indexOf("Google drive root '': 'root"))).isEmpty());
+    }
+
+    // Anything but that exact line is no answer: another root, another
+    // level, a quote missing, an id with a space or a quote, one of 7 or 129
+    // characters, text after the line, or text before rclone's date (a file
+    // name in the Drive that holds the line).
+    void rootIdLineMustBeExact()
+    {
+        const QByteArray id = "0AMadeUpRootId12345";
+        const QByteArray time = "2026/11/21 16:05:37 ";
+        const QByteArray head = time + "DEBUG : Google drive root '': 'root_folder_id = ";
+        const QByteArray tail = "' - save this in the config to speed up startup\n";
+        const QList<QByteArray> wrong{
+            time + "DEBUG : Google drive root 'sub': 'root_folder_id = " + id + tail,
+            time + "NOTICE: Google drive root '': 'root_folder_id = " + id + tail,
+            time + "INFO  : Google drive root '': 'root_folder_id = " + id + tail,
+            time + "DEBUG : Google drive root '': root_folder_id = " + id + tail,
+            head + id + " - save this in the config to speed up startup\n",
+            head + "0AMadeUp RootId12345" + tail,
+            head + "0AMadeUp\"RootId12345" + tail,
+            head + "0AMadeU" + tail,
+            head + QByteArray(129, 'A') + tail,
+            head + id + "' - save this in the config to speed up startup, or not\n",
+            "a folder named " + head + id + tail,
+            time + "DEBUG :  Google drive root '': 'root_folder_id = " + id + tail,
+        };
+        for (const QByteArray &line : wrong)
+            QVERIFY2(parseRootFolderId(line).isEmpty(), line.constData());
+        // The bounds themselves count.
+        QCOMPARE(parseRootFolderId(head + "0AMadeUp" + tail), QString("0AMadeUp"));
+        QCOMPARE(parseRootFolderId(head + QByteArray(128, 'A') + tail), QString(128, 'A'));
+        QCOMPARE(parseRootFolderId(head + "0A_made-up_9" + tail), QString("0A_made-up_9"));
+    }
+
+    // Two lines that name different roots are no answer; the same id twice
+    // is that id.
+    void twoRootIdsAreNoAnswer()
+    {
+        const QByteArray first = rootIdLine("0AMadeUpRootId12345");
+        const QByteArray second = rootIdLine("0AnotherMadeUpRoot1");
+        QVERIFY(parseRootFolderId(first + second).isEmpty());
+        QVERIFY(parseRootFolderId(second + "2026/11/21 16:05:38 DEBUG : something else\n" + first).isEmpty());
+        QCOMPARE(parseRootFolderId(first + first), QString("0AMadeUpRootId12345"));
+        QCOMPARE(parseRootFolderId(first + "2026/11/21 16:05:38 DEBUG : something else\n" + first),
+                 QString("0AMadeUpRootId12345"));
+    }
+
+    // The read names the account's rclone.conf on both of its calls, the
+    // dump of the section and the -vv listing, never a --dump flag; with no
+    // --config it names none. Its rclone inherits the environment (the
+    // token address tests depend on) minus what would move rclone's log
+    // away from stderr or turn on a dump.
+    void rootIdReadUsesTheAccountsConfig()
+    {
+        QTemporaryDir dir;
+        const IdentityTools tools = identityTools(dir.path());
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", shippedSection()}}));
+        QVERIFY(write(dir.filePath("vv-stderr"), rootIdLine("0AMadeUpRootId12345")));
+        const QString own = dir.filePath("own/rclone.conf");
+        const bool hadStream = qEnvironmentVariableIsSet("JOURNAL_STREAM");
+        const QByteArray oldStream = qgetenv("JOURNAL_STREAM");
+        qputenv("RCLONE_DUMP", "headers");
+        qputenv("RCLONE_LOG_FILE", dir.filePath("rclone-log.txt").toLocal8Bit());
+        qputenv("JOURNAL_STREAM", "8:12345");
+        qputenv("RCLONE_DRIVE_TOKEN_URL", "http://127.0.0.1:9/token");
+        const auto restore = qScopeGuard([hadStream, oldStream] {
+            qunsetenv("RCLONE_DUMP");
+            qunsetenv("RCLONE_LOG_FILE");
+            qunsetenv("RCLONE_DRIVE_TOKEN_URL");
+            if (hadStream)
+                qputenv("JOURNAL_STREAM", oldStream);
+            else
+                qunsetenv("JOURNAL_STREAM");
+        });
+        const RootIdRead read = readDriveRootId(tools, "gdrive", {"--config", own});
+        QVERIFY2(read.error.isEmpty(), qPrintable(read.error));
+        QCOMPARE(read.id, QString("0AMadeUpRootId12345"));
+        QVERIFY(!read.unsupported);
+        const QList<QStringList> calls = rcloneCalls(dir.path());
+        QCOMPARE(calls, (QList<QStringList>{{"config", "dump", "--config", own},
+                                            {"-vv", "lsjson", "gdrive:", "--max-depth", "1", "--dirs-only",
+                                             "--low-level-retries", "1", "--config", own}}));
+        for (const QStringList &call : calls)
+            for (const QString &argument : call)
+                QVERIFY2(!argument.startsWith("--dump"), qPrintable(argument));
+        QCOMPARE(readBytes(dir.filePath("vv-env")), QByteArray("unset unset unset http://127.0.0.1:9/token\n"));
+
+        // rclone's default file: no --config on either call.
+        QTemporaryDir second;
+        QVERIFY(writeDump(second.path(), QJsonObject{{"drive-sync", shippedSection()}}));
+        QVERIFY(write(second.filePath("vv-stderr"), rootIdLine("0AnotherMadeUpRoot1")));
+        const RootIdRead plain = readDriveRootId(identityTools(second.path()), "drive-sync", {});
+        QCOMPARE(plain.id, QString("0AnotherMadeUpRoot1"));
+        QCOMPARE(rcloneCalls(second.path()),
+                 (QList<QStringList>{{"config", "dump"},
+                                     {"-vv", "lsjson", "drive-sync:", "--max-depth", "1", "--dirs-only",
+                                      "--low-level-retries", "1"}}));
+    }
+
+    // Nothing rclone prints leaves the read but one scrubbed line of a
+    // failure: a run that ends well with the client and the tokens on its
+    // debug lines and no root line gives the fixed text; a failed run gives
+    // its last CRITICAL or ERROR line after the date and level, with the
+    // tools' client, the section's own client and its tokens replaced, then
+    // cut to 200 characters. A root id on a failed run is no answer, since
+    // the listing is the token's check, and never shows.
+    void rootIdReadNeverEchoesRclone()
+    {
+        QTemporaryDir dir;
+        const IdentityTools tools = identityTools(dir.path());
+        const OAuthClient client = fakeClient();
+        QJsonObject section = shippedSection();
+        section.insert("client_id", "424242-takeover.apps.googleusercontent.com");
+        section.insert("client_secret", "TAKEOVER-secret");
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", section}}));
+        const QStringList secrets{client.id,
+                                  client.secret,
+                                  "424242-takeover.apps.googleusercontent.com",
+                                  "TAKEOVER-secret",
+                                  "ya29.made-up-access-token",
+                                  "1//made-up-refresh-token"};
+        const QByteArray echoed = "id " + client.id.toUtf8() + " secret " + client.secret.toUtf8()
+                                  + " own 424242-takeover.apps.googleusercontent.com TAKEOVER-secret"
+                                    " token ya29.made-up-access-token 1//made-up-refresh-token";
+        const auto clean = [&](const QString &text) {
+            for (const QString &secret : secrets)
+                if (text.contains(secret))
+                    return false;
+            return !text.contains("Private folder") && !text.contains("0AMadeUpRootId12345");
+        };
+
+        QVERIFY(write(dir.filePath("vv-stderr"), "2026/11/21 16:05:37 DEBUG : " + echoed + "\n"));
+        RootIdRead read = readDriveRootId(tools, "gdrive", {});
+        QCOMPARE(read.error, QString("rclone printed no My Drive root id"));
+        QVERIFY(read.id.isEmpty());
+        QVERIFY(!read.unsupported);
+
+        QVERIFY(write(dir.filePath("vv-exit"), "1"));
+        QVERIFY(write(dir.filePath("vv-stderr"),
+                      "2026/11/21 16:05:37 ERROR : an earlier error\n"
+                      "2026/11/21 16:05:37 CRITICAL: Failed to create file system: "
+                          + echoed
+                          + "\n"
+                            "2026/11/21 16:05:38 DEBUG : a debug line after it "
+                          + echoed + "\n"));
+        read = readDriveRootId(tools, "gdrive", {});
+        QCOMPARE(read.error, QString("rclone failed: Failed to create file system: id <client id> secret <client secret> "
+                                     "own <client id> <client secret> token <token> <token>"));
+        QVERIFY(clean(read.error));
+
+        QVERIFY(write(dir.filePath("vv-stderr"),
+                      "2026/11/21 16:05:37 CRITICAL: the first\n2026/11/21 16:05:38 ERROR : the\tlast one\n"));
+        read = readDriveRootId(tools, "gdrive", {});
+        QCOMPARE(read.error, QString("rclone failed: the last one"));
+
+        // Scrubbed before it is cut, and the end kept, where rclone's
+        // wrapped errors put the cause (review fix 2): a secret across the cut
+        // never shows half, only a piece of what replaced it.
+        QVERIFY(write(dir.filePath("vv-stderr"),
+                      "2026/11/21 16:05:37 CRITICAL: " + client.secret.toUtf8() + QByteArray(195, 'y') + "\n"));
+        read = readDriveRootId(tools, "gdrive", {});
+        QCOMPARE(read.error, QString("rclone failed: ...t>") + QString(195, 'y'));
+        QVERIFY(!read.error.contains("fake-"));
+
+        // The addresses rclone quotes become their host, so the cause after
+        // them fits: rclone 1.75.2's offline line, with the token address
+        // the tests use.
+        QVERIFY(write(dir.filePath("vv-stderr"),
+                      "2026/11/21 16:05:37 CRITICAL: Failed to create file system for \"gdrive:\": couldn't find root "
+                      "directory ID: Get \"https://www.googleapis.com/drive/v3/files/"
+                      "root?alt=json&fields=id&prettyPrint=false&supportsAllDrives=true\": couldn't fetch token: Post "
+                      "\"http://127.0.0.1:9/token\": dial tcp 127.0.0.1:9: connect: connection refused\n"));
+        read = readDriveRootId(tools, "gdrive", {});
+        QCOMPARE(read.error, QString("rclone failed: Failed to create file system for \"gdrive:\": couldn't find root "
+                                     "directory ID: Get <www.googleapis.com>: couldn't fetch token: Post <127.0.0.1>: "
+                                     "dial tcp 127.0.0.1:9: connect: connection refused"));
+        // A bare address too, and one that names no host.
+        QVERIFY(write(dir.filePath("vv-stderr"), "2026/11/21 16:05:37 ERROR : see https://example.org/a?b=c for "
+                                                 "more, or \"https:///nothing\"\n"));
+        read = readDriveRootId(tools, "gdrive", {});
+        QCOMPARE(read.error, QString("rclone failed: see <example.org> for more, or <url>"));
+
+        // rclone's advice needs a terminal (CLAUDE.md: never repeat it), and
+        // keeping the end would show it: it goes, in the shape oauthutil
+        // writes for a refused token and in any other.
+        QVERIFY(write(dir.filePath("vv-stderr"),
+                      "2026/11/21 16:05:37 CRITICAL: Failed to create file system for \"gdrive:\": couldn't find root "
+                      "directory ID: couldn't fetch token: oauth2: \"invalid_grant\" \"Bad Request\": maybe token "
+                      "expired? - try refreshing with \"rclone config reconnect gdrive:\"\n"));
+        read = readDriveRootId(tools, "gdrive", {});
+        QCOMPARE(read.error, QString("rclone failed: Failed to create file system for \"gdrive:\": couldn't find root "
+                                     "directory ID: couldn't fetch token: oauth2: \"invalid_grant\" \"Bad Request\""));
+        for (const QByteArray &line :
+             {QByteArray("failed to get token - please run: rclone config reconnect gdrive: - boom"),
+              QByteArray("no refresh token found - run `rclone config reconnect`"),
+              QByteArray("maybe token expired? - try refreshing with \"rclone config reconnect gdrive:\": oauth2: boom"),
+              QByteArray(300, 'z') + ": Rclone Config\tReconnect gdrive: now"}) {
+            QVERIFY(write(dir.filePath("vv-stderr"), "2026/11/21 16:05:37 CRITICAL: " + line + "\n"));
+            read = readDriveRootId(tools, "gdrive", {});
+            QVERIFY2(read.error.startsWith("rclone failed: "), qPrintable(read.error));
+            QVERIFY2(!read.error.contains("reconnect", Qt::CaseInsensitive), qPrintable(read.error));
+            QVERIFY2(read.error.size() <= 215, qPrintable(read.error));
+        }
+
+        // Still too long once the addresses went: the end is kept, one line,
+        // at most 200 characters after "rclone failed: ".
+        QVERIFY(write(dir.filePath("vv-stderr"), "2026/11/21 16:05:37 CRITICAL: Failed: " + QByteArray(250, 'w')
+                                                     + ": dial tcp 127.0.0.1:9: connect: connection refused\n"));
+        read = readDriveRootId(tools, "gdrive", {});
+        QVERIFY2(read.error.startsWith("rclone failed: ..."), qPrintable(read.error));
+        QVERIFY2(read.error.endsWith(": dial tcp 127.0.0.1:9: connect: connection refused"), qPrintable(read.error));
+        QCOMPARE(read.error.size(), QString("rclone failed: ").size() + 200);
+        QVERIFY(!read.error.contains('\n'));
+
+        QVERIFY(write(dir.filePath("vv-stderr"),
+                      rootIdLine("0AMadeUpRootId12345") + "2026/11/21 16:05:38 CRITICAL: Failed to lsjson: denied\n"));
+        read = readDriveRootId(tools, "gdrive", {});
+        QVERIFY(read.id.isEmpty());
+        QCOMPARE(read.error, QString("rclone failed: Failed to lsjson: denied"));
+        QVERIFY(clean(read.error));
+
+        QVERIFY(write(dir.filePath("vv-exit"), "3"));
+        QVERIFY(write(dir.filePath("vv-stderr"), rootIdLine("0AMadeUpRootId12345") + "2026/11/21 16:05:38 DEBUG : "
+                                                     + echoed + "\n"));
+        read = readDriveRootId(tools, "gdrive", {});
+        QVERIFY(read.id.isEmpty());
+        QCOMPARE(read.error, QString("rclone failed with exit code 3"));
+    }
+
+    // A listing that never ends is stopped at the read's budget, with the
+    // fixed text; the default budget is the 40 s of notify's time budget.
+    void rootIdReadTimesOut()
+    {
+        QCOMPARE(IdentityTools().readTimeoutMs, 40000);
+        QCOMPARE(IdentityTools().dumpTimeoutMs, 15000);
+        QTemporaryDir dir;
+        IdentityTools tools = identityTools(dir.path());
+        tools.readTimeoutMs = 1000;
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", shippedSection()}}));
+        QVERIFY(write(dir.filePath("vv-hangs"), ""));
+        QElapsedTimer clock;
+        clock.start();
+        const RootIdRead read = readDriveRootId(tools, "gdrive", {});
+        QCOMPARE(read.error, QString("rclone did not answer within 1 s"));
+        QVERIFY(read.id.isEmpty());
+        QVERIFY(!read.unsupported);
+        QVERIFY2(clock.elapsed() < 4000, qPrintable(QString::number(clock.elapsed())));
+
+        tools.rclone.clear();
+        QCOMPARE(readDriveRootId(tools, "gdrive", {}).error, QString("rclone was not found on PATH"));
+    }
+
+    // A remote whose root is a folder it names has no identity: the root
+    // id line is then absent or names that folder. Nothing is listed, and
+    // the reason never quotes the value. A missing remote, or one that is
+    // not Google Drive, has none either; an empty root_folder_id is no
+    // setting at all.
+    void sectionWithRootFolderIdIsUnsupported()
+    {
+        QTemporaryDir dir;
+        const IdentityTools tools = identityTools(dir.path());
+        QVERIFY(write(dir.filePath("vv-stderr"), rootIdLine("0AMadeUpRootId12345")));
+        QJsonObject section = shippedSection();
+        section.insert("root_folder_id", "0AMadeUpFolderId999");
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", section}}));
+        RootIdRead read = readDriveRootId(tools, "gdrive", {});
+        QVERIFY(read.unsupported);
+        QVERIFY(read.id.isEmpty());
+        QCOMPARE(read.error, QString("the remote gdrive sets root_folder_id, so DriveSync cannot tell which Google "
+                                     "account it syncs with"));
+        QCOMPARE(rcloneCalls(dir.path()), (QList<QStringList>{{"config", "dump"}}));
+
+        section = shippedSection();
+        section.insert("type", "onedrive");
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", section}}));
+        read = readDriveRootId(tools, "gdrive", {});
+        QVERIFY(read.unsupported);
+        QCOMPARE(read.error, QString("the remote gdrive is not Google Drive"));
+
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"other", shippedSection()}}));
+        read = readDriveRootId(tools, "gdrive", {});
+        QVERIFY(read.unsupported);
+        QCOMPARE(read.error, QString("rclone has no remote called gdrive"));
+        QCOMPARE(rcloneCalls(dir.path()).size(), 3);  // three dumps, no listing
+
+        section = shippedSection();
+        section.insert("root_folder_id", "");
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", section}}));
+        read = readDriveRootId(tools, "gdrive", {});
+        QVERIFY2(read.error.isEmpty(), qPrintable(read.error));
+        QVERIFY(!read.unsupported);
+        QCOMPARE(read.id, QString("0AMadeUpRootId12345"));
+    }
+
+    // A shared drive is not the account's My Drive: no identity, no listing.
+    // The empty team_drive rclone writes after a sign-in is no shared drive.
+    void sectionWithTeamDriveIsUnsupported()
+    {
+        QTemporaryDir dir;
+        const IdentityTools tools = identityTools(dir.path());
+        QVERIFY(write(dir.filePath("vv-stderr"), rootIdLine("0AMadeUpRootId12345")));
+        QJsonObject section = shippedSection();
+        section.insert("team_drive", "0AMadeUpTeamDrive12");
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", section}}));
+        RootIdRead read = readDriveRootId(tools, "gdrive", {});
+        QVERIFY(read.unsupported);
+        QVERIFY(read.id.isEmpty());
+        QCOMPARE(read.error, QString("the remote gdrive is a shared drive (team_drive), so DriveSync cannot tell "
+                                     "which Google account it syncs with"));
+        QCOMPARE(rcloneCalls(dir.path()), (QList<QStringList>{{"config", "dump"}}));
+
+        QCOMPARE(shippedSection().value("team_drive").toString(), QString());
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", shippedSection()}}));
+        read = readDriveRootId(tools, "gdrive", {});
+        QVERIFY2(read.error.isEmpty(), qPrintable(read.error));
+        QVERIFY(!read.unsupported);
+        QCOMPARE(read.id, QString("0AMadeUpRootId12345"));
+        QCOMPARE(rcloneCalls(dir.path()).size(), 3);
+    }
+
+    // Real rclone with no way to reach Google: a made-up client and an expired
+    // made-up token in a scratch rclone.conf, Google's token address on a
+    // closed local port. readDriveRootId fails closed: no id, rclone's own
+    // CRITICAL line as the reason, none of the four made-up values in it, the
+    // file untouched. rclone's default ten low-level retries take about 100 s
+    // offline, past the read's 40 s, and one ends in about 5 s on the same
+    // line (rclone 1.75.2, 2026-11-21), so ending on rclone's line well within
+    // the budget shows the read asks for one. No client is given to scrub:
+    // the section's own values are what keeps them out.
+    void rootIdReadFailsClosedOffline()
+    {
+        const QString rclone = QStandardPaths::findExecutable("rclone");
+        if (rclone.isEmpty())
+            QSKIP("rclone is not installed");
+        QTemporaryDir dir;
+        const QString conf = dir.filePath("rclone.conf");
+        const QByteArray clientId = "123456789012-madeupclient.apps.googleusercontent.com";
+        const QByteArray clientSecret = "MADEUP-client-secret";
+        const QByteArray accessToken = "ya29.MADEUP-access-token";
+        const QByteArray refreshToken = "1//MADEUP-refresh-token";
+        const QByteArray text = "[madeup]\ntype = drive\nclient_id = " + clientId + "\nclient_secret = " + clientSecret
+                                + "\nscope = drive\ntoken = {\"access_token\":\"" + accessToken
+                                + "\",\"token_type\":\"Bearer\",\"refresh_token\":\"" + refreshToken
+                                + "\",\"expiry\":\"2001-01-01T00:00:00Z\"}\n";
+        {
+            QFile file(conf);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::NewOnly, QFile::ReadOwner | QFile::WriteOwner));
+            QCOMPARE(file.write(text), text.size());
+        }
+        const QFile::Permissions others = QFile::ReadGroup | QFile::WriteGroup | QFile::ExeGroup | QFile::ReadOther
+                                          | QFile::WriteOther | QFile::ExeOther;
+        QVERIFY(!(QFileInfo(conf).permissions() & others));
+
+        qputenv("RCLONE_DRIVE_TOKEN_URL", "http://127.0.0.1:9/token");
+        const auto restore = qScopeGuard([] { qunsetenv("RCLONE_DRIVE_TOKEN_URL"); });
+        IdentityTools tools;
+        tools.rclone = rclone;
+        QElapsedTimer clock;
+        clock.start();
+        const RootIdRead read = readDriveRootId(tools, "madeup", {"--config", conf});
+        QVERIFY2(clock.elapsed() < 30000, qPrintable(QString("the read took %1 ms").arg(clock.elapsed())));
+        QVERIFY(read.id.isEmpty());
+        QVERIFY(!read.unsupported);
+        QVERIFY2(read.error.startsWith("rclone failed: Failed to create file system for "), qPrintable(read.error));
+        QVERIFY2(read.error.size() <= 215, qPrintable(read.error));
+        // rclone's line is about 295 characters, its cause at the end; the
+        // addresses it quotes give way so the cause survives (review fix 2).
+        QVERIFY2(read.error.contains("connection refused"), qPrintable(read.error));
+        QVERIFY2(!read.error.contains("http"), qPrintable(read.error));
+        QVERIFY(!read.error.contains("root_folder_id"));
+        for (const QByteArray &value : {clientId, clientSecret, accessToken, refreshToken})
+            QVERIFY2(!read.error.contains(QString::fromUtf8(value)), "a made-up value of the section reached the reason");
+        QCOMPARE(readBytes(conf), text);
+        const QFileInfo after(conf);
+        QVERIFY(!(after.permissions() & others));
+    }
+
+    // The account record as written and read back: exactly the six keys,
+    // indented like DriveSync's other files; and what does not read is no
+    // record, with the reason.
+    void accountRecordRoundTrips()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("account.json");
+        AccountRecord record;
+        record.remote = "gdrive";
+        record.rcloneConfig = dir.filePath("rclone.conf");
+        record.madeByDriveSync = true;
+        record.client = "own";
+        record.driveRootId = "0AMadeUpRootId12345";
+        QString error;
+        QVERIFY2(writeAccountRecord(path, record, &error), qPrintable(error));
+        const auto read = readAccountRecord(path, &error);
+        QVERIFY2(read, qPrintable(error));
+        QCOMPARE(read->version, 1);
+        QCOMPARE(read->remote, record.remote);
+        QCOMPARE(read->rcloneConfig, record.rcloneConfig);
+        QCOMPARE(read->madeByDriveSync, true);
+        QCOMPARE(read->client, QString("own"));
+        QCOMPARE(read->driveRootId, record.driveRootId);
+        const QByteArray bytes = readBytes(path);
+        QVERIFY2(bytes.contains("\n    \"remote\""), bytes.constData());
+        const QJsonObject good = QJsonDocument::fromJson(bytes).object();
+        QCOMPARE(good.keys(), (QStringList{"client", "driveRootId", "madeByDriveSync", "rcloneConfig", "remote", "version"}));
+        // Each client value reads back; empty optional fields too.
+        for (const QString &client : {QString("shipped"), QString("own"), QString("other")}) {
+            AccountRecord plain;
+            plain.remote = "drive-sync";
+            plain.client = client;
+            QVERIFY2(writeAccountRecord(path, plain, &error), qPrintable(error));
+            const auto again = readAccountRecord(path, &error);
+            QVERIFY2(again, qPrintable(error));
+            QCOMPARE(again->client, client);
+            QVERIFY(again->rcloneConfig.isEmpty() && again->driveRootId.isEmpty() && !again->madeByDriveSync);
+        }
+        // A record DriveSync could not read back is never written.
+        AccountRecord unknown = record;
+        unknown.client = "someone";
+        QVERIFY(!writeAccountRecord(path, unknown, &error));
+        AccountRecord unnamed = record;
+        unnamed.remote.clear();
+        QVERIFY(!writeAccountRecord(path, unnamed, &error));
+        QVERIFY(!writeAccountRecord(dir.filePath("no-folder/account.json"), record, &error));
+        QVERIFY(!QFileInfo::exists(dir.filePath("no-folder")));
+
+        error.clear();
+        QVERIFY(!readAccountRecord(dir.filePath("missing.json"), &error));
+        QVERIFY2(error.contains("missing.json"), qPrintable(error));
+        const QList<QPair<QString, QJsonValue>> broken{
+            {QStringLiteral("version"), QJsonValue(2)},          {QStringLiteral("remote"), QJsonValue(QString())},
+            {QStringLiteral("rcloneConfig"), QJsonValue(1)},      {QStringLiteral("madeByDriveSync"), QJsonValue(QString("yes"))},
+            {QStringLiteral("client"), QJsonValue(QString("x"))}, {QStringLiteral("driveRootId"), QJsonValue(false)}};
+        for (const auto &[key, value] : broken) {
+            QJsonObject object = good;
+            object.insert(key, value);
+            QVERIFY(write(path, QJsonDocument(object).toJson()));
+            error.clear();
+            QVERIFY2(!readAccountRecord(path, &error), qPrintable(key));
+            QVERIFY2(!error.isEmpty(), qPrintable(key));
+            object = good;
+            object.remove(key);
+            QVERIFY(write(path, QJsonDocument(object).toJson()));
+            error.clear();
+            QVERIFY2(!readAccountRecord(path, &error), qPrintable("no " + key));
+            QVERIFY2(!error.isEmpty(), qPrintable("no " + key));
+        }
+        QVERIFY(write(path, "[]"));
+        QVERIFY(!readAccountRecord(path, &error));
+    }
+
+    // The record names the remote; the client and the token stay in rclone's
+    // file, whether the record comes from classifyRemote or from the account's
+    // config dump.
+    void accountRecordNeverHoldsTheClient()
+    {
+        QTemporaryDir dir;
+        const OAuthClient client = fakeClient();
+        const QJsonObject section = shippedSection();
+        const QStringList secrets{client.id, client.secret, "made-up-access-token", "made-up-refresh-token"};
+        QString error;
+        const QString direct = dir.filePath("direct.json");
+        QVERIFY2(writeAccountRecord(direct, classifyRemote(section, "drive-sync", QString(), client), &error),
+                 qPrintable(error));
+        const BackendPaths paths = recordAccount(dir.path(), "drive-sync:");
+        QVERIFY(!paths.accountRecord.isEmpty());
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"drive-sync", section}}));
+        QCOMPARE(ensureAccountRecord(paths, recordTools(dir.path())), QString());
+        for (const QString &file : {direct, paths.accountRecord}) {
+            const QByteArray bytes = readBytes(file);
+            QVERIFY2(bytes.contains("\"drive-sync\""), qPrintable(file));
+            for (const QString &secret : secrets)
+                QVERIFY2(!bytes.contains(secret.toUtf8()), qPrintable(file + " holds a made-up secret"));
+        }
+    }
+
+    // The maintainer's remote: drive-sync, made by DriveSync's first setup
+    // with the client this build carries, in rclone's default file.
+    void classifiesTheMaintainersRemote()
+    {
+        const AccountRecord record = classifyRemote(shippedSection(), "drive-sync", QString(), fakeClient());
+        QCOMPARE(record.version, 1);
+        QCOMPARE(record.remote, QString("drive-sync"));
+        QVERIFY(record.rcloneConfig.isEmpty());
+        QCOMPARE(record.madeByDriveSync, true);
+        QCOMPARE(record.client, QString("shipped"));
+        QVERIFY(record.driveRootId.isEmpty());
+
+        // The same through the account's config, which names no --config.
+        QTemporaryDir dir;
+        const BackendPaths paths = recordAccount(dir.path(), "drive-sync:", oldUnitConfig().rcloneFlags);
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", QJsonObject{{"type", "drive"}}}, {"drive-sync", shippedSection()}}));
+        QCOMPARE(ensureAccountRecord(paths, recordTools(dir.path())), QString());
+        QString error;
+        const auto stored = readAccountRecord(paths.accountRecord, &error);
+        QVERIFY2(stored, qPrintable(error));
+        QCOMPARE(stored->remote, QString("drive-sync"));
+        QVERIFY(stored->rcloneConfig.isEmpty());
+        QCOMPARE(stored->madeByDriveSync, true);
+        QCOMPARE(stored->client, QString("shipped"));
+        QVERIFY(stored->driveRootId.isEmpty());
+        QCOMPARE(rcloneCalls(dir.path()), (QList<QStringList>{{"config", "dump"}}));
+    }
+
+    // A taken-over remote was made by the user, with any other client (or
+    // rclone's own, with no client_id at all): never DriveSync's. Nor is one
+    // that carries this build's client under another name than the one
+    // first setup creates (review fix 1): only signin's create path makes a
+    // remote with that client, and it always names it kNewRemoteName, so
+    // gdrive: with the shipped id was copied or made by hand, and 5.5's
+    // disconnect must never remove it.
+    void classifiesATakeoverRemote()
+    {
+        const OAuthClient client = fakeClient();
+        for (const QString &name : {QString("gdrive"), QString("drive-sync-account1"), QString("Drive-sync"),
+                                    QString("drive-sync2")}) {
+            const AccountRecord copied = classifyRemote(shippedSection(), name, QString(), client);
+            QCOMPARE(copied.remote, name);
+            QCOMPARE(copied.madeByDriveSync, false);
+            QCOMPARE(copied.client, QString("other"));
+        }
+        QJsonObject section = shippedSection();
+        section.insert("client_id", "someone-else.apps.googleusercontent.com");
+        AccountRecord record = classifyRemote(section, "gdrive", QString(), client);
+        QCOMPARE(record.remote, QString("gdrive"));
+        QCOMPARE(record.madeByDriveSync, false);
+        QCOMPARE(record.client, QString("other"));
+
+        section.remove("client_id");
+        section.remove("client_secret");
+        record = classifyRemote(section, "gdrive", QString(), client);
+        QCOMPARE(record.madeByDriveSync, false);
+        QCOMPARE(record.client, QString("other"));
+
+        // The shipped id on another backend, or on a build with no client.
+        QJsonObject other = shippedSection();
+        other.insert("type", "onedrive");
+        record = classifyRemote(other, "gdrive", QString(), client);
+        QCOMPARE(record.madeByDriveSync, false);
+        QCOMPARE(record.client, QString("other"));
+        record = classifyRemote(shippedSection(), "drive-sync", QString(), std::nullopt);
+        QCOMPARE(record.madeByDriveSync, false);
+        QCOMPARE(record.client, QString("other"));
+    }
+
+    // No section at all (the remote is gone from rclone's file): other.
+    void classifiesAnUnknownRemote()
+    {
+        const AccountRecord record = classifyRemote(QJsonObject(), "gdrive", QString(), fakeClient());
+        QCOMPARE(record.remote, QString("gdrive"));
+        QCOMPARE(record.madeByDriveSync, false);
+        QCOMPARE(record.client, QString("other"));
+        QVERIFY(record.driveRootId.isEmpty());
+
+        QTemporaryDir dir;
+        const BackendPaths paths = recordAccount(dir.path());
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"drive-sync", shippedSection()}}));
+        QCOMPARE(ensureAccountRecord(paths, recordTools(dir.path())), QString());
+        QString error;
+        const auto stored = readAccountRecord(paths.accountRecord, &error);
+        QVERIFY2(stored, qPrintable(error));
+        QCOMPARE(stored->remote, QString("gdrive"));
+        QCOMPARE(stored->madeByDriveSync, false);
+        QCOMPARE(stored->client, QString("other"));
+    }
+
+    // Legacy mode writes nothing of the record: creating accounts/ would flip
+    // the resolver to accounts mode with no account. The view with no account
+    // has no record either, even over roots whose base carries one.
+    void noRecordInLegacyMode()
+    {
+        QTemporaryDir dir;
+        AccountRoots roots = accountRoots(dir.path());
+        QVERIFY(writeAccountConfig(roots.configRoot + "/config.json", dir.filePath("Drive"), dir.filePath("drive-sync.log")));
+        const AccountSet set = resolveAccounts(roots);
+        QCOMPARE(set.mode, QString("legacy"));
+        QCOMPARE(set.accounts.size(), 1);
+        const BackendPaths paths = set.accounts.first();
+        QVERIFY(paths.accountRecord.isEmpty());
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", shippedSection()}}));
+        QCOMPARE(ensureAccountRecord(paths, recordTools(dir.path())), QString());
+        QVERIFY(rcloneCalls(dir.path()).isEmpty());
+        QVERIFY(!QFileInfo::exists(roots.configRoot + "/accounts"));
+        QVERIFY(!QFileInfo::exists(roots.configRoot + "/account.json"));
+        QVERIFY(!QFileInfo::exists(roots.stateRoot + "/fix.lock"));
+        QCOMPARE(resolveAccounts(roots).mode, QString("legacy"));
+
+        roots.base.accountRecord = roots.configRoot + "/accounts/account1/account.json";
+        QVERIFY(resolveAccounts(roots).accounts.first().accountRecord.isEmpty());
+        QVERIFY(noAccountPaths(roots).accountRecord.isEmpty());
+        QVERIFY(BackendPaths().accountRecord.isEmpty());
+    }
+
+    // The record comes from the rclone.conf the account's config names with
+    // --config, in either spelling; the resolver and a new account's paths
+    // name the record beside the account's config.
+    void recordReadsTheAccountsOwnConfig()
+    {
+        QTemporaryDir dir;
+        const QString own = dir.filePath("own/rclone.conf");
+        const BackendPaths paths =
+            recordAccount(dir.path(), "gdrive:", {"--resilient", "--config", own, "--drive-skip-gdocs"});
+        QCOMPARE(paths.accountRecord, dir.filePath("config/accounts/account1/account.json"));
+        QCOMPARE(newAccountPaths(accountRoots(dir.path()), "account2").accountRecord,
+                 dir.filePath("config/accounts/account2/account.json"));
+        QJsonObject section = shippedSection();
+        section.insert("client_id", "someone-else.apps.googleusercontent.com");
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", section}}));
+        QCOMPARE(ensureAccountRecord(paths, recordTools(dir.path())), QString());
+        QCOMPARE(rcloneCalls(dir.path()), (QList<QStringList>{{"config", "dump", "--config", own}}));
+        QString error;
+        const auto stored = readAccountRecord(paths.accountRecord, &error);
+        QVERIFY2(stored, qPrintable(error));
+        QCOMPARE(stored->remote, QString("gdrive"));
+        QCOMPARE(stored->rcloneConfig, own);
+        QCOMPARE(stored->client, QString("other"));
+
+        QTemporaryDir second;
+        const QString joined = second.filePath("joined.conf");
+        const BackendPaths other = recordAccount(second.path(), "work:sub/dir", {"--config=" + joined});
+        QVERIFY(writeDump(second.path(), QJsonObject{{"work", section}}));
+        QCOMPARE(ensureAccountRecord(other, recordTools(second.path())), QString());
+        QCOMPARE(rcloneCalls(second.path()), (QList<QStringList>{{"config", "dump", "--config", joined}}));
+        const auto joinedRecord = readAccountRecord(other.accountRecord, &error);
+        QVERIFY2(joinedRecord, qPrintable(error));
+        QCOMPARE(joinedRecord->remote, QString("work"));
+        QCOMPARE(joinedRecord->rcloneConfig, joined);
+    }
+
+    // The record is written under the account's lock: refused while the move
+    // to accounts runs; the config dump waits for nobody, the write waits for
+    // the lock; and a record another writer made meanwhile is kept.
+    void recordWrittenUnderTheAccountLock()
+    {
+        QTemporaryDir dir;
+        const BackendPaths paths = recordAccount(dir.path());
+        QVERIFY(!paths.accountRecord.isEmpty());
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", shippedSection()}}));
+        const RecordTools tools = recordTools(dir.path());
+        QVERIFY(QDir().mkpath(paths.stateRoot));
+        QVERIFY(write(migrationJournalPath(paths.stateRoot), "{}"));
+        QCOMPARE(ensureAccountRecord(paths, tools), QString("DriveSync is moving to accounts; try again in a minute"));
+        QVERIFY(!QFileInfo::exists(paths.accountRecord));
+        QVERIFY(QFile::remove(migrationJournalPath(paths.stateRoot)));
+        const qsizetype callsBefore = rcloneCalls(dir.path()).size();
+
+        AccountRecord theirs;
+        theirs.remote = "gdrive";
+        theirs.client = "own";
+        theirs.madeByDriveSync = true;
+        theirs.driveRootId = "0AMadeUpRootId12345";
+        std::atomic<bool> done{false};
+        QString answer = "not run";
+        std::thread writer;
+        // A check that fails inside the block returns with the writer still
+        // running: the lock is released first, then this joins it, so the
+        // failure is reported instead of aborting the whole binary.
+        const auto joinWriter = qScopeGuard([&] {
+            if (writer.joinable())
+                writer.join();
+        });
+        {
+            FixLock held(paths.appState);
+            QVERIFY(held.held());
+            writer = std::thread([&] {
+                answer = ensureAccountRecord(paths, tools);
+                done = true;
+            });
+            QTest::qWait(600);
+            QVERIFY(!done);
+            QCOMPARE(rcloneCalls(dir.path()).size(), callsBefore + 1);
+            QVERIFY(!QFileInfo::exists(paths.accountRecord));
+            QString error;
+            QVERIFY2(writeAccountRecord(paths.accountRecord, theirs, &error), qPrintable(error));
+        }
+        writer.join();
+        QVERIFY(done);
+        QCOMPARE(answer, QString());
+        QString error;
+        const auto kept = readAccountRecord(paths.accountRecord, &error);
+        QVERIFY2(kept, qPrintable(error));
+        QCOMPARE(kept->client, QString("own"));
+        QCOMPARE(kept->driveRootId, theirs.driveRootId);
+
+        QVERIFY(QFile::remove(paths.accountRecord));
+        QCOMPARE(ensureAccountRecord(paths, tools), QString());
+        const auto written = readAccountRecord(paths.accountRecord, &error);
+        QVERIFY2(written, qPrintable(error));
+        // gdrive: with the shipped id is no name DriveSync gives (review fix 1).
+        QCOMPARE(written->client, QString("other"));
+        QVERIFY(written->driveRootId.isEmpty());
+    }
+
+    // A record is never classified again: one that reads is left alone, and
+    // one that does not is an error, never replaced, since it may hold the
+    // stored root id. No rclone call either way.
+    void existingRecordIsKept()
+    {
+        QTemporaryDir dir;
+        const BackendPaths paths = recordAccount(dir.path());
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", shippedSection()}}));
+        AccountRecord stored;
+        stored.remote = "gdrive";
+        stored.client = "other";
+        stored.driveRootId = "0AMadeUpRootId12345";
+        QString error;
+        QVERIFY2(writeAccountRecord(paths.accountRecord, stored, &error), qPrintable(error));
+        const QByteArray before = readBytes(paths.accountRecord);
+        QCOMPARE(ensureAccountRecord(paths, recordTools(dir.path())), QString());
+        QCOMPARE(readBytes(paths.accountRecord), before);
+
+        QVERIFY(write(paths.accountRecord, "{\"version\": 1, \"remote\": \"gdr"));
+        const QString answer = ensureAccountRecord(paths, recordTools(dir.path()));
+        QVERIFY2(answer.contains(paths.accountRecord), qPrintable(answer));
+        QCOMPARE(readBytes(paths.accountRecord), QByteArray("{\"version\": 1, \"remote\": \"gdr"));
+        QVERIFY(rcloneCalls(dir.path()).isEmpty());
+    }
+
+    // Nothing is written when the remote cannot be classified: a config that
+    // does not load, rclone failing, hanging or printing no JSON. rclone's own
+    // words never reach the answer: they can quote the config it read.
+    void failedDumpWritesNoRecord()
+    {
+        QTemporaryDir dir;
+        const BackendPaths paths = recordAccount(dir.path());
+        RecordTools tools = recordTools(dir.path());
+        QVERIFY(write(dir.filePath("dump"), "not json"));
+        QCOMPARE(ensureAccountRecord(paths, tools), QString("rclone config dump did not print a JSON object"));
+        QVERIFY(!QFileInfo::exists(paths.accountRecord));
+
+        const QString failing = dir.filePath("failing-rclone");
+        const bool failingWritten =
+            write(failing, "#!/bin/sh\necho \"Failed to load config: client_secret = MADEUP-secret\" >&2\nexit 3\n");
+        QVERIFY(failingWritten);
+        QFile::setPermissions(failing, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        tools.rclone = failing;
+        const QString failed = ensureAccountRecord(paths, tools);
+        QCOMPARE(failed, QString("rclone config dump failed with exit code 3"));
+        QVERIFY(!QFileInfo::exists(paths.accountRecord));
+
+        const QString hanging = dir.filePath("hanging-rclone");
+        const bool hangingWritten = write(hanging, "#!/bin/sh\nexec sleep 5\n");
+        QVERIFY(hangingWritten);
+        QFile::setPermissions(hanging, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        tools.rclone = hanging;
+        tools.dumpTimeoutMs = 500;
+        QElapsedTimer clock;
+        clock.start();
+        QCOMPARE(ensureAccountRecord(paths, tools), QString("rclone config dump did not answer within 0.5 s"));
+        QVERIFY(clock.elapsed() < 4000);
+        QVERIFY(!QFileInfo::exists(paths.accountRecord));
+
+        tools.rclone.clear();
+        QCOMPARE(ensureAccountRecord(paths, tools), QString("rclone was not found on PATH"));
+
+        tools = recordTools(dir.path());
+        const qsizetype callsBefore = rcloneCalls(dir.path()).size();
+        QVERIFY(write(paths.config, "{"));
+        const QString unloadable = ensureAccountRecord(paths, tools);
+        QVERIFY2(unloadable.startsWith("cannot tell which remote the account syncs with: "), qPrintable(unloadable));
+        QVERIFY(!QFileInfo::exists(paths.accountRecord));
+        QCOMPARE(rcloneCalls(dir.path()).size(), callsBefore);
+    }
+
+    // Step 5.3, Task 4: the identity hold as written and read back, each
+    // cause with its own keys, a pending one with the hold it replaced or
+    // none; and what would not read back as written is never written.
+    void identityHoldRoundTrips()
+    {
+        QTemporaryDir dir;
+        const QString appState = dir.filePath("app");
+        const QString proc = dir.filePath("proc");
+        const QString file = identityHoldPath(appState);
+        const QDateTime now = QDateTime::fromSecsSinceEpoch(1795176000, QTimeZone::UTC);
+        QCOMPARE(file, appState + "/identity-hold.json");
+        QVERIFY(!readIdentityHold(appState, proc, now).present);
+        QVERIFY(!readIdentityHold(QString(), proc, now).present);
+        QVERIFY(fakeSignInProcess(proc, 4242));
+        const auto keysOf = [&file] {
+            QStringList keys = QJsonDocument::fromJson(readBytes(file)).object().keys();
+            keys.sort();
+            return keys;
+        };
+        QString error;
+
+        const IdentityHold other = identityHold("otherAccount", now.addSecs(-60));
+        QVERIFY2(writeIdentityHold(appState, other, &error), qPrintable(error));
+        QCOMPARE(keysOf(), (QStringList{"cause", "since", "version"}));
+        QCOMPARE(QJsonDocument::fromJson(readBytes(file)).object().value("version").toInt(), 1);
+        IdentityHold read = readIdentityHold(appState, proc, now);
+        QVERIFY(read.present);
+        QCOMPARE(read.cause, QString("otherAccount"));
+        QCOMPARE(read.since, other.since);
+        QVERIFY(read.reason.isEmpty() && read.previousCause.isEmpty() && !read.live);
+        QCOMPARE(read.pid, qint64(0));
+
+        const IdentityHold unchecked = identityHold("unchecked", now.addSecs(-30), "rclone did not answer within 40 s");
+        QVERIFY2(writeIdentityHold(appState, unchecked, &error), qPrintable(error));
+        QCOMPARE(keysOf(), (QStringList{"cause", "reason", "since", "version"}));
+        read = readIdentityHold(appState, proc, now);
+        QCOMPARE(read.cause, QString("unchecked"));
+        QCOMPARE(read.reason, unchecked.reason);
+        QCOMPARE(read.since, unchecked.since);
+        QVERIFY(!read.live);
+
+        IdentityHold pending = identityHold("pending", now.addSecs(-10), QString(), 4242);
+        QVERIFY2(writeIdentityHold(appState, pending, &error), qPrintable(error));
+        QCOMPARE(keysOf(), (QStringList{"cause", "pid", "since", "version"}));
+        read = readIdentityHold(appState, proc, now);
+        QCOMPARE(read.cause, QString("pending"));
+        QCOMPARE(read.pid, qint64(4242));
+        QCOMPARE(read.since, pending.since);
+        QVERIFY(read.live);
+        QVERIFY(read.previousCause.isEmpty() && read.previousReason.isEmpty() && read.reason.isEmpty());
+        const QList<QPair<QString, QString>> previous{{"otherAccount", QString()}, {"unchecked", kSignInStoppedReason}};
+        for (const auto &[cause, reason] : previous) {
+            pending.previousCause = cause;
+            pending.previousReason = reason;
+            QVERIFY2(writeIdentityHold(appState, pending, &error), qPrintable(error));
+            QCOMPARE(keysOf(), (QStringList{"cause", "pid", "previous", "since", "version"}));
+            QVERIFY(QJsonDocument::fromJson(readBytes(file)).object().value("previous").toObject()
+                    == (QJsonObject{{"cause", cause}, {"reason", reason}}));
+            read = readIdentityHold(appState, proc, now);
+            QCOMPARE(read.cause, QString("pending"));
+            QVERIFY(read.live);
+            QCOMPARE(read.previousCause, cause);
+            QCOMPARE(read.previousReason, reason);
+        }
+
+        QVERIFY(clearIdentityHold(appState));
+        QVERIFY(!QFileInfo::exists(file));
+        QVERIFY(clearIdentityHold(appState));  // nothing to clear
+        QList<IdentityHold> refused{identityHold(QString(), now),
+                                    identityHold("paused", now),
+                                    identityHold("otherAccount", QDateTime()),
+                                    identityHold("otherAccount", now, "a reason it would lose"),
+                                    identityHold("unchecked", now),
+                                    identityHold("unchecked", now, "a reason", 4242),
+                                    identityHold("pending", now),
+                                    identityHold("pending", now, QString(), -1),
+                                    identityHold("pending", now, "a reason it would lose", 4242)};
+        IdentityHold nested = identityHold("pending", now, QString(), 4242);
+        for (const auto &[cause, reason] : QList<QPair<QString, QString>>{{"pending", QString()},
+                                                                          {"unchecked", QString()},
+                                                                          {"somethingElse", QString()},
+                                                                          {"otherAccount", "a reason it would lose"},
+                                                                          {QString(), "a reason with no cause"}}) {
+            nested.previousCause = cause;
+            nested.previousReason = reason;
+            refused << nested;
+        }
+        IdentityHold previousOnOther = identityHold("otherAccount", now);
+        previousOnOther.previousCause = "unchecked";
+        previousOnOther.previousReason = "a reason";
+        refused << previousOnOther;
+        for (const IdentityHold &bad : refused) {
+            error.clear();
+            QVERIFY2(!writeIdentityHold(appState, bad, &error),
+                     qPrintable(QString("%1 / %2 / %3").arg(bad.cause, bad.reason, bad.previousCause)));
+            QVERIFY(!error.isEmpty());
+            QVERIFY(!QFileInfo::exists(file));
+        }
+    }
+
+    // Step 5.3, Task 4: a hold is the headline accountHeld, an error, and no
+    // sync can start, over sources that are otherwise ok; its cause is the
+    // causeKind, and only unchecked carries a detail. The status command and
+    // the window read it from the account's state folder.
+    void holdShowsAsAccountHeld()
+    {
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const SnapshotSources clean = idleSources(successfulRun(now.toLocalTime().addSecs(-600), 60), now);
+        const Snapshot before = buildSnapshot(clean);
+        QCOMPARE(before.summary.status, QString("ok"));
+        QVERIFY(before.canSyncNow);
+        QCOMPARE(toneFor("accountHeld"), QString("error"));
+        const QString reason = "rclone did not answer within 40 s";
+        for (const auto &[cause, detail] :
+             QList<QPair<QString, QString>>{{"otherAccount", QString()}, {"unchecked", reason}}) {
+            SnapshotSources src = clean;
+            src.hold = identityHold(cause, now.addSecs(-60), detail);
+            src.hold.present = true;
+            const Snapshot s = buildSnapshot(src);
+            QCOMPARE(s.summary.status, QString("accountHeld"));
+            QCOMPARE(s.summary.causeKind, cause);
+            QCOMPARE(s.summary.causeDetail, detail);
+            QCOMPARE(s.tone, QString("error"));
+            QVERIFY(!s.canSyncNow);
+            const QJsonObject json = snapshotToJson(s, QDateTime(), now);
+            QCOMPARE(json.keys().size(), 20);
+            QCOMPARE(json.value("status").toString(), QString("accountHeld"));
+            QCOMPARE(json.value("causeKind").toString(), cause);
+            QCOMPARE(json.value("causeDetail").toString(), detail);
+            QVERIFY(!json.value("canSyncNow").toBool(true));
+        }
+
+        QTemporaryDir dir;
+        AccountRoots roots = accountRoots(dir.path());
+        QVERIFY(makeStatusAccount(roots, dir.path(), "account1", successfulRun(now.toLocalTime().addSecs(-400), 300)));
+        roots.base.systemctl = fakeSystemctl(dir.path(), now.toLocalTime().addSecs(-400));
+        const QList<BackendPaths> accounts = resolveAccounts(roots).accounts;
+        QCOMPARE(accounts.size(), 1);
+        const BackendPaths &paths = accounts.first();
+        QVERIFY(QDir().mkpath(paths.appState));
+        Backend backend(paths);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.status(), QString("ok"), 5000);
+        QVERIFY(backend.canSyncNow());
+        QString error;
+        QVERIFY2(writeIdentityHold(paths.appState, identityHold("unchecked", now.addSecs(-60), reason), &error),
+                 qPrintable(error));
+        const QJsonObject object = QJsonDocument::fromJson(statusOf({"--json"}, accounts).out.toUtf8()).object();
+        QCOMPARE(object.value("status").toString(), QString("accountHeld"));
+        QCOMPARE(object.value("causeKind").toString(), QString("unchecked"));
+        QCOMPARE(object.value("causeDetail").toString(), reason);
+        QCOMPARE(object.value("tone").toString(), QString("error"));
+        QVERIFY(!object.value("canSyncNow").toBool(true));
+        QCOMPARE(statusOf({}, accounts).out, QString("accountHeld\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(backend.status(), QString("accountHeld"), 5000);
+        QCOMPARE(backend.causeKind(), QString("unchecked"));
+        QCOMPARE(backend.causeDetail(), reason);
+        QCOMPARE(backend.tone(), QString("error"));
+        QVERIFY(!backend.canSyncNow());
+        QVERIFY(clearIdentityHold(paths.appState));
+        QTRY_COMPARE_WITH_TIMEOUT(backend.status(), QString("ok"), 5000);
+        QVERIFY(backend.canSyncNow());
+    }
+
+    // Step 5.3, Task 4: while the sign-in that wrote a pending hold runs, the
+    // headline stays what it was (the window's dialog shows the sign-in), and
+    // no sync can start. One second inside the sign-in's time plus its grace
+    // it is still live.
+    void liveSignInHoldKeepsTheHeadline()
+    {
+        QTemporaryDir dir;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const int limit = kSignInTimeoutMs / 1000 + kPendingHoldGraceSeconds;
+        QCOMPARE(limit, 12 * 60);
+        const QString proc = dir.filePath("proc");
+        const QString appState = dir.filePath("hold");
+        QVERIFY(fakeSignInProcess(proc, 4242));
+        QString error;
+        IdentityHold pending = identityHold("pending", now.addSecs(-(limit - 1)), QString(), 4242);
+        pending.previousCause = "otherAccount";
+        QVERIFY2(writeIdentityHold(appState, pending, &error), qPrintable(error));
+        const IdentityHold hold = readIdentityHold(appState, proc, now);
+        QVERIFY(hold.present);
+        QVERIFY(hold.live);
+        QCOMPARE(hold.cause, QString("pending"));
+        const QString good = successfulRun(now.toLocalTime().addSecs(-900), 60);
+        for (const QString &log : {good, good + failedRun(now.toLocalTime().addSecs(-200))}) {
+            SnapshotSources src = idleSources(log, now);
+            const Snapshot without = buildSnapshot(src);
+            QVERIFY(without.canSyncNow);
+            src.hold = hold;
+            const Snapshot with = buildSnapshot(src);
+            QCOMPARE(with.summary.status, without.summary.status);
+            QCOMPARE(with.summary.causeKind, without.summary.causeKind);
+            QCOMPARE(with.summary.causeDetail, without.summary.causeDetail);
+            QCOMPARE(with.tone, without.tone);
+            QVERIFY(!with.canSyncNow);
+        }
+
+        // The status command, with the sign-in's process under the roots' proc.
+        AccountRoots roots = accountRoots(dir.path());
+        QVERIFY(makeStatusAccount(roots, dir.path(), "account1", successfulRun(now.toLocalTime().addSecs(-400), 300)));
+        roots.base.systemctl = fakeSystemctl(dir.path(), now.toLocalTime().addSecs(-400));
+        const QList<BackendPaths> accounts = resolveAccounts(roots).accounts;
+        QCOMPARE(accounts.size(), 1);
+        QCOMPARE(accounts.first().proc, proc);
+        pending.since = QDateTime::currentDateTimeUtc().addSecs(-30);
+        QVERIFY2(writeIdentityHold(accounts.first().appState, pending, &error), qPrintable(error));
+        const QJsonObject object = QJsonDocument::fromJson(statusOf({"--json"}, accounts).out.toUtf8()).object();
+        QCOMPARE(object.value("status").toString(), QString("ok"));
+        QCOMPARE(object.value("tone").toString(), QString("ok"));
+        QVERIFY(!object.value("canSyncNow").toBool(true));
+    }
+
+    // Step 5.3, Task 4: a pending hold with no sign-in behind it reads as
+    // unchecked: its pid gone, the pid of another program (drive-sync
+    // status, drive-sync.sh, whose name holds the app's, the app's old
+    // name), a since one second past the sign-in's time plus its grace,
+    // ahead of now or missing. A hold file that does not read holds too,
+    // naming itself. No reader writes it: status and the window leave its
+    // bytes as they were.
+    void deadSignInHoldIsUnchecked()
+    {
+        QTemporaryDir dir;
+        const QString proc = dir.filePath("proc");
+        const QString appState = dir.filePath("hold");
+        const QString file = identityHoldPath(appState);
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const int limit = kSignInTimeoutMs / 1000 + kPendingHoldGraceSeconds;
+        QVERIFY(fakeSignInProcess(proc, 4242));
+        QVERIFY(fakeProcess(proc, 4343, "drive-sync"));
+        QVERIFY(fakeSignInProcess(proc, 4444, "/home/someone/.local/bin/drive-sync.sh"));
+        QVERIFY(fakeSignInProcess(proc, 4545, "/usr/bin/drivesync"));
+        QVERIFY(fakeSignInProcess(proc, 4646, "/usr/bin/drive-sync", "signing"));
+        const QList<QPair<qint64, QDateTime>> dead{{4141, now.addSecs(-10)},
+                                                   {4343, now.addSecs(-10)},
+                                                   {4444, now.addSecs(-10)},
+                                                   {4545, now.addSecs(-10)},
+                                                   {4646, now.addSecs(-10)},
+                                                   {4242, now.addSecs(-(limit + 1))},
+                                                   {4242, now.addSecs(120)}};
+        QString error;
+        for (const auto &[pid, since] : dead) {
+            IdentityHold pending = identityHold("pending", since, QString(), pid);
+            pending.previousCause = "otherAccount";
+            QVERIFY2(writeIdentityHold(appState, pending, &error), qPrintable(error));
+            const QByteArray bytes = readBytes(file);
+            QString reason;
+            const QString problem = uncheckedHoldProblem(appState, proc, now, &reason);
+            QVERIFY2(problem.isEmpty(), qPrintable(QString("pid %1: %2").arg(pid).arg(problem)));
+            QCOMPARE(reason, QString(kSignInStoppedReason));
+            QCOMPARE(readBytes(file), bytes);
+        }
+        // With no since there is no telling how old it is.
+        QVERIFY(write(file, QJsonDocument(QJsonObject{{"version", 1}, {"cause", "pending"}, {"pid", 4242}}).toJson()));
+        QString reason;
+        QString problem = uncheckedHoldProblem(appState, proc, now, &reason);
+        QVERIFY2(problem.isEmpty(), qPrintable(problem));
+        QCOMPARE(reason, QString(kSignInStoppedReason));
+
+        const QList<QByteArray> unreadable{
+            QByteArray("{"),
+            QByteArray("[]"),
+            QByteArray(),
+            QJsonDocument(QJsonObject{{"version", 2}, {"cause", "otherAccount"}, {"since", 1}}).toJson(),
+            QJsonDocument(QJsonObject{{"cause", "otherAccount"}, {"since", 1}}).toJson(),
+            QJsonDocument(QJsonObject{{"version", 1}, {"cause", "later"}, {"since", 1}}).toJson(),
+            QJsonDocument(QJsonObject{{"version", 1}, {"since", 1}}).toJson(),
+            QJsonDocument(QJsonObject{{"version", 1}, {"cause", "unchecked"}, {"since", 1}}).toJson(),
+            QJsonDocument(QJsonObject{{"version", 1}, {"cause", "unchecked"}, {"since", 1}, {"reason", ""}}).toJson(),
+            QJsonDocument(QJsonObject{{"version", 1}, {"cause", "pending"}, {"since", 1}, {"pid", 4242},
+                                      {"previous", QJsonObject{{"cause", "pending"}, {"reason", ""}}}})
+                .toJson()};
+        for (const QByteArray &bytes : unreadable) {
+            QVERIFY(write(file, bytes));
+            problem = uncheckedHoldProblem(appState, proc, now, &reason);
+            QVERIFY2(problem.isEmpty(), qPrintable(problem + ": " + QString::fromUtf8(bytes)));
+            QVERIFY2(reason.startsWith(file + " cannot be read"), qPrintable(reason));
+            QCOMPARE(readBytes(file), bytes);
+        }
+        // A folder in its place does not read either.
+        QVERIFY(QFile::remove(file) && QDir().mkpath(file));
+        problem = uncheckedHoldProblem(appState, proc, now, &reason);
+        QVERIFY2(problem.isEmpty(), qPrintable(problem));
+        QVERIFY2(reason.startsWith(file + " cannot be read"), qPrintable(reason));
+        QVERIFY(QDir(file).removeRecursively());
+        // Nor does a link that leads nowhere.
+        QVERIFY(QFile::link(dir.filePath("nowhere"), file));
+        problem = uncheckedHoldProblem(appState, proc, now, &reason);
+        QVERIFY2(problem.isEmpty(), qPrintable(problem));
+        QVERIFY2(reason.startsWith(file + " cannot be read"), qPrintable(reason));
+        QVERIFY(clearIdentityHold(appState));
+        QVERIFY(!QFileInfo(file).isSymLink());
+
+        // Status and the window read a dead sign-in's hold and leave it as it was.
+        AccountRoots roots = accountRoots(dir.path());
+        QVERIFY(makeStatusAccount(roots, dir.path(), "account1", successfulRun(now.toLocalTime().addSecs(-400), 300)));
+        roots.base.systemctl = fakeSystemctl(dir.path(), now.toLocalTime().addSecs(-400));
+        const QList<BackendPaths> accounts = resolveAccounts(roots).accounts;
+        QCOMPARE(accounts.size(), 1);
+        const BackendPaths &paths = accounts.first();
+        IdentityHold pending = identityHold("pending", now.addSecs(-10), QString(), 4141);
+        pending.previousCause = "otherAccount";
+        QVERIFY2(writeIdentityHold(paths.appState, pending, &error), qPrintable(error));
+        const QByteArray bytes = readBytes(identityHoldPath(paths.appState));
+        const QJsonObject object = QJsonDocument::fromJson(statusOf({"--json"}, accounts).out.toUtf8()).object();
+        QCOMPARE(object.value("status").toString(), QString("accountHeld"));
+        QCOMPARE(object.value("causeKind").toString(), QString("unchecked"));
+        QCOMPARE(object.value("causeDetail").toString(), QString(kSignInStoppedReason));
+        Backend backend(paths);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.status(), QString("accountHeld"), 5000);
+        QCOMPARE(backend.causeKind(), QString("unchecked"));
+        QCOMPARE(readBytes(identityHoldPath(paths.appState)), bytes);
+    }
+
+    // Step 5.3, Task 4: the window decides with the time it reads the hold
+    // at. A live sign-in's young pending hold keeps the headline and stops
+    // the sync; the same sign-in's hold past its time plus the grace is held,
+    // as status says.
+    void backendReadsTheHoldWithItsClock()
+    {
+        QTemporaryDir dir;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const int limit = kSignInTimeoutMs / 1000 + kPendingHoldGraceSeconds;
+        AccountRoots roots = accountRoots(dir.path());
+        QVERIFY(makeStatusAccount(roots, dir.path(), "account1", successfulRun(now.toLocalTime().addSecs(-400), 300)));
+        roots.base.systemctl = fakeSystemctl(dir.path(), now.toLocalTime().addSecs(-400));
+        QVERIFY(fakeSignInProcess(roots.base.proc, 4242));
+        const QList<BackendPaths> accounts = resolveAccounts(roots).accounts;
+        QCOMPARE(accounts.size(), 1);
+        const BackendPaths &paths = accounts.first();
+        QString error;
+        QVERIFY2(writeIdentityHold(paths.appState, identityHold("pending", now.addSecs(-30), QString(), 4242), &error),
+                 qPrintable(error));
+        Backend backend(paths);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.status(), QString("ok"), 5000);
+        QVERIFY(!backend.canSyncNow());
+        QVERIFY2(writeIdentityHold(paths.appState, identityHold("pending", now.addSecs(-(limit + 5)), QString(), 4242),
+                                   &error),
+                 qPrintable(error));
+        QTRY_COMPARE_WITH_TIMEOUT(backend.status(), QString("accountHeld"), 5000);
+        QCOMPARE(backend.causeKind(), QString("unchecked"));
+        QCOMPARE(backend.causeDetail(), QString(kSignInStoppedReason));
+        QVERIFY(!backend.canSyncNow());
+    }
+
+    // Step 5.3, Task 13: after a sign-in again that lifted the hold, the
+    // window refreshes and then asks canSyncNow on the next line, before the
+    // watch on the state folder has fired: the refresh alone must see it.
+    void refreshSeesALiftedHoldAtOnce()
+    {
+        QTemporaryDir dir;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        AccountRoots roots = accountRoots(dir.path());
+        QVERIFY(makeStatusAccount(roots, dir.path(), "account1", successfulRun(now.toLocalTime().addSecs(-400), 300)));
+        roots.base.systemctl = fakeSystemctl(dir.path(), now.toLocalTime().addSecs(-400));
+        const QList<BackendPaths> accounts = resolveAccounts(roots).accounts;
+        QCOMPARE(accounts.size(), 1);
+        const BackendPaths &paths = accounts.first();
+        QString error;
+        QVERIFY2(writeIdentityHold(paths.appState, identityHold("otherAccount", now.addSecs(-60)), &error),
+                 qPrintable(error));
+        Backend backend(paths);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.status(), QString("accountHeld"), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.nextRun().isValid(), 5000);  // systemd answered
+        QVERIFY(!backend.canSyncNow());
+        QVERIFY(QFile::remove(identityHoldPath(paths.appState)));
+        backend.refresh();
+        QCOMPARE(backend.status(), QString("ok"));
+        QVERIFY(backend.canSyncNow());
+    }
+
+    // Step 5.3, Task 4: the hold comes right after notLoaded, so it outranks
+    // a fix at any step, a pause, a run and a failure; a live sign-in keeps
+    // whichever of them was shown.
+    void holdOutranksAFixAndAPause()
+    {
+        SyncInputs in = healthy();
+        in.heldCause = "otherAccount";
+        QCOMPARE(Backend::summarize(in).status, QString("accountHeld"));
+        for (const char *step : {"preparing", "confirm", "base", "questions", "finishing", "failed"}) {
+            in.fixStep = step;
+            QCOMPARE(Backend::summarize(in).status, QString("accountHeld"));
+        }
+        in.fixInterrupted = true;
+        in.fixStep = "base";
+        QCOMPARE(Backend::summarize(in).status, QString("accountHeld"));
+        in.fixInterrupted = false;
+        in.fixStep.clear();
+        in.paused = true;
+        QCOMPARE(Backend::summarize(in).status, QString("accountHeld"));
+        in.running = true;
+        in.resyncRunning = true;
+        QCOMPARE(Backend::summarize(in).status, QString("accountHeld"));
+        in.running = false;
+        in.resyncRunning = false;
+        in.paused = false;
+        in.lastOutcome = "failed";
+        in.lastCauseKind = "lostListings";
+        QCOMPARE(Backend::summarize(in).status, QString("accountHeld"));
+        QCOMPARE(Backend::summarize(in).causeKind, QString("otherAccount"));
+        QVERIFY(Backend::summarize(in).causeDetail.isEmpty());
+
+        in = healthy();
+        in.heldCause = "pending";
+        in.holdLive = true;
+        in.fixStep = "confirm";
+        QCOMPARE(Backend::summarize(in).status, QString("fixWaiting"));
+        in.fixStep.clear();
+        in.paused = true;
+        QCOMPARE(Backend::summarize(in).status, QString("paused"));
+
+        // From the sources: a fix's mark and a pause are still there, and
+        // still reported, but the hold is the headline.
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        SnapshotSources src = idleSources(successfulRun(now.toLocalTime().addSecs(-3600), 480), now);
+        src.managed = true;
+        src.fixPresent = true;
+        src.fix = fixAt("base");
+        src.fixUnitActive = true;
+        QCOMPARE(buildSnapshot(src).summary.status, QString("fixing"));
+        src.hold = identityHold("otherAccount", now.addSecs(-60));
+        src.hold.present = true;
+        QCOMPARE(buildSnapshot(src).summary.status, QString("accountHeld"));
+        src.fixPresent = false;
+        src.pause.present = true;
+        src.pause.since = now.addSecs(-60);
+        const Snapshot paused = buildSnapshot(src);
+        QCOMPARE(paused.summary.status, QString("accountHeld"));
+        QVERIFY(paused.paused);
+        QVERIFY(!paused.canSyncNow);
+    }
+
+    // Step 5.3, Task 4: what systemd and the config say comes first:
+    // unavailable, configError and notLoaded each outrank the hold.
+    void configErrorOutranksTheHold()
+    {
+        SyncInputs in = healthy();
+        in.heldCause = "unchecked";
+        in.heldReason = "rclone printed no My Drive root id";
+        in.configError = "/x/config.json is not a JSON object: illegal value";
+        QCOMPARE(Backend::summarize(in).status, QString("configError"));
+        QCOMPARE(Backend::summarize(in).causeDetail, in.configError);
+        in.configError.clear();
+        in.serviceLoad = "not-found";
+        QCOMPARE(Backend::summarize(in).status, QString("notLoaded"));
+        in.serviceLoad = "loaded";
+        in.systemctlWorks = false;
+        QCOMPARE(Backend::summarize(in).status, QString("unavailable"));
+        in.systemctlWorks = true;
+        SyncSummary s = Backend::summarize(in);
+        QCOMPARE(s.status, QString("accountHeld"));
+        QCOMPARE(s.causeKind, QString("unchecked"));
+        QCOMPARE(s.causeDetail, in.heldReason);
+        // A cause the summary does not know, or a pending hold not marked
+        // live, holds as unchecked: never a pass.
+        for (const char *cause : {"pending", "somethingElse"}) {
+            in.heldCause = cause;
+            s = Backend::summarize(in);
+            QCOMPARE(s.status, QString("accountHeld"));
+            QCOMPARE(s.causeKind, QString("unchecked"));
+        }
+
+        // And from the sources, an account whose config does not load.
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        SnapshotSources src = idleSources(successfulRun(now.toLocalTime().addSecs(-600), 60), now);
+        src.hold = identityHold("otherAccount", now.addSecs(-60));
+        src.hold.present = true;
+        src.configError = "/x/config.json has no remote";
+        const Snapshot snapshot = buildSnapshot(src);
+        QCOMPARE(snapshot.summary.status, QString("configError"));
+        QVERIFY(!snapshot.canSyncNow);
+    }
+
+    // Step 5.3, Task 4: the hold changes no contract. Version 2 keeps its 20
+    // keys and version 3 its 21 per account; accountHeld is a value of
+    // status, otherAccount and unchecked values of causeKind. With the hold
+    // on the second account, worst names it (a tie would name the first).
+    void statusJsonKeepsItsKeysWithAHold()
+    {
+        QTemporaryDir dir;
+        const QDateTime now = QDateTime::currentDateTime();
+        AccountRoots roots = accountRoots(dir.path());
+        roots.home = dir.path();
+        QVERIFY(makeLabelledAccount(roots, dir.path(), "account1", "Drive", successfulRun(now.addSecs(-400), 300)));
+        QVERIFY(makeLabelledAccount(roots, dir.path(), "account2", "Drive2", successfulRun(now.addSecs(-400), 300)));
+        roots.base.systemctl = fakeSystemctl(dir.path(), now.addSecs(-400));
+        const QList<BackendPaths> accounts = resolveAccounts(roots).accounts;
+        QCOMPARE(accounts.size(), 2);
+        const auto parse = [](const QString &text) { return QJsonDocument::fromJson(text.toUtf8()).object(); };
+        QJsonObject all = parse(statusOf({"--json", "--all"}, accounts).out);
+        QCOMPARE(all.value("worst").toString(), QString("account1"));
+        QCOMPARE(all.value("accounts").toArray().at(1).toObject().value("status").toString(), QString("ok"));
+
+        QStringList perAccount{"status", "tone", "causeKind", "causeDetail", "warnings", "running", "resync",
+                               "canSyncNow", "lastSuccess", "lastRun", "currentRun", "nextRun", "failingSince",
+                               "typicalSeconds", "conflicts", "managed", "paused", "pausedUntil", "id", "label",
+                               "folder"};
+        perAccount.sort();
+        const QString reason = "rclone failed: Failed to create file system for \"gdrive:\"";
+        for (const auto &[cause, detail] :
+             QList<QPair<QString, QString>>{{"otherAccount", QString()}, {"unchecked", reason}}) {
+            QString error;
+            QVERIFY2(writeIdentityHold(accounts.at(1).appState,
+                                       identityHold(cause, QDateTime::currentDateTimeUtc().addSecs(-60), detail), &error),
+                     qPrintable(error));
+            const QJsonObject two = parse(statusOf({"--json"}, accounts).out);
+            QCOMPARE(two.keys().size(), 20);
+            QCOMPARE(two.value("version").toInt(), 2);
+            QCOMPARE(two.value("status").toString(), QString("accountHeld"));
+            QCOMPARE(two.value("causeKind").toString(), cause);
+            QCOMPARE(two.value("causeDetail").toString(), detail);
+            QCOMPARE(two.value("tone").toString(), QString("error"));
+            QVERIFY(!two.value("canSyncNow").toBool(true));
+
+            all = parse(statusOf({"--json", "--all"}, accounts).out);
+            QStringList top = all.keys();
+            top.sort();
+            QCOMPARE(top, (QStringList{"accounts", "canSyncNow", "now", "tone", "version", "worst"}));
+            QCOMPARE(all.value("version").toInt(), 3);
+            QCOMPARE(all.value("worst").toString(), QString("account2"));
+            QCOMPARE(all.value("tone").toString(), QString("error"));
+            QVERIFY(all.value("canSyncNow").toBool());  // account1 still can
+            const QJsonArray list = all.value("accounts").toArray();
+            QCOMPARE(list.size(), 2);
+            for (const QJsonValue &entry : list) {
+                QStringList keys = entry.toObject().keys();
+                keys.sort();
+                QCOMPARE(keys, perAccount);
+            }
+            const QJsonObject first = list.at(0).toObject();
+            const QJsonObject held = list.at(1).toObject();
+            QCOMPARE(first.value("status").toString(), QString("ok"));
+            QVERIFY(first.value("canSyncNow").toBool());
+            QCOMPARE(held.value("id").toString(), QString("account2"));
+            QCOMPARE(held.value("status").toString(), QString("accountHeld"));
+            QCOMPARE(held.value("tone").toString(), QString("error"));
+            QCOMPARE(held.value("causeKind").toString(), cause);
+            QCOMPARE(held.value("causeDetail").toString(), detail);
+            QVERIFY(!held.value("canSyncNow").toBool(true));
+
+            const QStringList text = statusOf({}, accounts).out.split('\n', Qt::SkipEmptyParts);
+            QCOMPARE(text, (QStringList{"Drive (account1)", "  ok", "Drive2 (account2)", "  accountHeld"}));
+        }
+    }
+
+    // Step 5.3, Task 4: a hold is never written while the move to accounts
+    // is under way. Its writers take AccountWriteLock, which refuses then,
+    // and writeIdentityHold itself takes no lock, so it works under one; no
+    // reader writes anything: status and the window, with the journal and a
+    // hold present, leave the account's state folder as it was.
+    void holdNeverWrittenWhileMoving()
+    {
+        QTemporaryDir dir;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        AccountRoots roots = accountRoots(dir.path());
+        QVERIFY(makeStatusAccount(roots, dir.path(), "account1", successfulRun(now.toLocalTime().addSecs(-400), 300)));
+        roots.base.systemctl = fakeSystemctl(dir.path(), now.toLocalTime().addSecs(-400));
+        const QList<BackendPaths> accounts = resolveAccounts(roots).accounts;
+        QCOMPARE(accounts.size(), 1);
+        const BackendPaths &paths = accounts.first();
+        const QString file = identityHoldPath(paths.appState);
+        QVERIFY(QDir().mkpath(paths.appState));
+        QString error;
+        {
+            const AccountWriteLock lock(paths);
+            QVERIFY(lock.held());
+            QVERIFY(lock.refusal().isEmpty());
+            QVERIFY2(writeIdentityHold(paths.appState, identityHold("otherAccount", now), &error), qPrintable(error));
+            QVERIFY(clearIdentityHold(paths.appState));
+        }
+        QVERIFY(!QFileInfo::exists(file));
+
+        QVERIFY(write(migrationJournalPath(paths.stateRoot), "{}"));
+        {
+            const AccountWriteLock lock(paths);
+            QCOMPARE(lock.refusal(), QString("DriveSync is moving to accounts; try again in a minute"));
+        }
+        QVERIFY(!QFileInfo::exists(file));
+
+        // A hold written before the move began, as the move finds it.
+        QVERIFY(QFile::remove(migrationJournalPath(paths.stateRoot)));
+        IdentityHold pending = identityHold("pending", now.addSecs(-10), QString(), 4141);
+        pending.previousCause = "otherAccount";
+        QVERIFY2(writeIdentityHold(paths.appState, pending, &error), qPrintable(error));
+        QVERIFY(write(migrationJournalPath(paths.stateRoot), "{}"));
+        const auto stateFolder = [&paths] {
+            QMap<QString, QByteArray> files;
+            QDirIterator it(paths.stateRoot, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot,
+                            QDirIterator::Subdirectories);
+            while (it.hasNext()) {
+                const QString path = it.next();
+                files.insert(path, readBytes(path));
+            }
+            return files;
+        };
+        const QMap<QString, QByteArray> before = stateFolder();
+        QVERIFY(before.contains(file));
+        const QJsonObject object = QJsonDocument::fromJson(statusOf({"--json"}, accounts).out.toUtf8()).object();
+        QCOMPARE(object.value("status").toString(), QString("accountHeld"));
+        QVERIFY(!object.value("canSyncNow").toBool(true));
+        statusOf({"--json", "--all"}, accounts);
+        {
+            Backend backend(paths);
+            QTRY_COMPARE_WITH_TIMEOUT(backend.status(), QString("accountHeld"), 5000);
+            QTest::qWait(300);
+        }
+        QCOMPARE(stateFolder(), before);
+    }
+
+    // Step 5.3, Task 5: what the hold holds. run-condition skips a held
+    // account right after the move's check, before the machine guard is
+    // asked (a guard that fails could otherwise turn the hold into a failed
+    // tick) and before a pause that ended is cleared; in legacy mode and in
+    // accounts mode alike, since the headline reads the hold in both.
+    void runConditionSkipsAHeldAccount()
+    {
+        QTemporaryDir dir;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const QString asked = dir.filePath("guard-asked");
+        SyncConfig config = oldUnitConfig();
+        config.runOnlyWhen = QString("touch '%1'").arg(asked);
+        BackendPaths accounts = withAccountUnits(controlPaths(dir.path(), true), "account1");
+        accounts.configRoot = dir.filePath("config");
+        QString error;
+        QVERIFY(writeMachineGuard(machineGuardPath(accounts.configRoot), config.runOnlyWhen, &error));
+        for (const BackendPaths &paths : {controlPaths(dir.path(), true), accounts}) {
+            const QString mode = paths.accountsMode ? "accounts mode" : "legacy mode";
+            QCOMPARE(runConditionCommand(paths, config, now), 0);
+            QVERIFY2(QFile::remove(asked), qPrintable(mode));
+            for (const HoldCase &c : holdCases(paths.proc, now)) {
+                const QString name = mode + ", " + c.name;
+                QVERIFY2(writeIdentityHold(paths.appState, c.hold, &error), qPrintable(error));
+                QCOMPARE(identityHoldRefusal(paths, now), c.refusal);
+                QCOMPARE(runConditionCommand(paths, config, now), 1);
+                QVERIFY2(!QFile::exists(asked), qPrintable(name));
+            }
+            // A pause that ended stays for the first tick after the hold.
+            PauseMark ended;
+            ended.present = true;
+            ended.since = now.addSecs(-7200);
+            ended.until = now.addSecs(-3600);
+            QVERIFY(writePause(pauseFilePath(paths.appState), ended));
+            QCOMPARE(runConditionCommand(paths, config, now), 1);
+            QVERIFY(readPause(pauseFilePath(paths.appState)).present);
+            QVERIFY(clearIdentityHold(paths.appState));
+            QCOMPARE(runConditionCommand(paths, config, now), 0);
+            QVERIFY(!readPause(pauseFilePath(paths.appState)).present);
+            QVERIFY2(QFile::remove(asked), qPrintable(mode));
+        }
+    }
+
+    // run checks the hold before the mark that lets deletions through is
+    // taken and before rclone is looked for, and says why in the log as each
+    // refusal of run does. The filters have no .md5, so a run that missed
+    // the hold refuses on them (no base was made) and can never exec rclone
+    // from this test.
+    void runRefusesAHeldAccount()
+    {
+        QTemporaryDir dir;
+        const FixSetup s = makeFixSetup(dir.path());
+        QVERIFY(!QFile::exists(s.config.filtersFile + ".md5"));
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        AllowDeletes allow;
+        allow.count = 11;
+        allow.notebookCount = 11;
+        allow.total = 21;
+        allow.at = now;
+        allow.runStart = now.addSecs(-300);
+        for (const HoldCase &c : holdCases(s.paths.proc, now)) {
+            QString error;
+            QVERIFY2(writeIdentityHold(s.paths.appState, c.hold, &error), qPrintable(error));
+            QVERIFY(writeAllowDeletes(s.paths.appState, allow));
+            QString errors;
+            QTextStream err(&errors);
+            QCOMPARE(runRunCommand(s.paths, err), 1);
+            err.flush();
+            QCOMPARE(errors, "drive-sync: did not start rclone: " + c.refusal + "\n");
+            QVERIFY2(QFile::exists(allowDeletesPath(s.paths.appState)), qPrintable(c.name));
+            const QStringList logged = QString::fromUtf8(readBytes(s.config.logFile)).split('\n', Qt::SkipEmptyParts);
+            QVERIFY2(logged.last().endsWith(" CRITICAL: DriveSync did not start rclone: " + c.refusal),
+                     qPrintable(logged.last()));
+        }
+        // With no hold the same run gets as far as the mark (and refuses: no
+        // base was ever made), which shows the mark above was kept by the hold.
+        QVERIFY(clearIdentityHold(s.paths.appState));
+        if (!QStandardPaths::findExecutable("rclone").isEmpty()) {
+            QString errors;
+            QTextStream err(&errors);
+            QCOMPARE(runRunCommand(s.paths, err), 1);
+            err.flush();
+            QVERIFY2(errors.contains(kFirstSyncPendingReason), qPrintable(errors));
+            QVERIFY(!QFile::exists(allowDeletesPath(s.paths.appState)));
+        }
+    }
+
+    void syncRefusesAHeldAccount()
+    {
+        QTemporaryDir dir;
+        QTemporaryDir otherDir;
+        const BackendPaths paths = controlPaths(dir.path(), true);
+        const BackendPaths other = withAccountUnits(controlPaths(otherDir.path(), true), "account2");
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        QString out, err;
+        QTextStream o(&out), e(&err);
+        for (const HoldCase &c : holdCases(paths.proc, now)) {
+            QString error;
+            QVERIFY2(writeIdentityHold(paths.appState, c.hold, &error), qPrintable(error));
+            out.clear();
+            QCOMPARE(runSyncCommand({"--json"}, {paths}, o, e), 1);
+            QCOMPARE(QJsonDocument::fromJson(out.toUtf8()).object().value("error").toString(), c.refusal);
+            QVERIFY2(calls(dir.path()).isEmpty(), qPrintable(c.name));
+            // The hold is this account's: another one still syncs.
+            out.clear();
+            QCOMPARE(runSyncCommand({"--json"}, {paths, other}, o, e), 1);
+            const QJsonArray answers = QJsonDocument::fromJson(out.toUtf8()).object().value("accounts").toArray();
+            QCOMPARE(answers.at(0).toObject().value("error").toString(), c.refusal);
+            QCOMPARE(answers.at(1).toObject().value("ok").toBool(), true);
+            QCOMPARE(calls(otherDir.path()).last(), QString("systemctl --user start --no-block drive-sync@account2.service"));
+            QVERIFY2(calls(dir.path()).isEmpty(), qPrintable(c.name));
+        }
+        // Ahead of a fix and a pause, as the headline is.
+        PauseMark pause;
+        pause.present = true;
+        QVERIFY(writePause(pauseFilePath(paths.appState), pause));
+        QVERIFY(writeFix(paths.appState, fixAt("confirm")));
+        out.clear();
+        QCOMPARE(runSyncCommand({"--json"}, {paths}, o, e), 1);
+        QCOMPARE(QJsonDocument::fromJson(out.toUtf8()).object().value("error").toString(),
+                 holdCases(paths.proc, now).last().refusal);
+        QVERIFY(clearFix(paths.appState));
+        QVERIFY(clearPause(pauseFilePath(paths.appState)));
+        QVERIFY(clearIdentityHold(paths.appState));
+        QCOMPARE(runSyncCommand({}, {paths}, o, e), 0);
+        QCOMPARE(calls(dir.path()), QStringList{"systemctl --user start --no-block drive-sync.service"});
+    }
+
+    // As during a fix: the pause goes, and the run resume would start does
+    // not, since run-condition would skip it anyway. The hold stays.
+    void resumeStartsNoRunWhileHeld()
+    {
+        QTemporaryDir dir;
+        const BackendPaths paths = controlPaths(dir.path(), true);
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        PauseMark pause;
+        pause.present = true;
+        QString out, err;
+        QTextStream o(&out), e(&err);
+        for (const HoldCase &c : holdCases(paths.proc, now)) {
+            QString error;
+            QVERIFY2(writeIdentityHold(paths.appState, c.hold, &error), qPrintable(error));
+            const QByteArray held = readBytes(identityHoldPath(paths.appState));
+            QVERIFY(writePause(pauseFilePath(paths.appState), pause));
+            out.clear();
+            QCOMPARE(runResumeCommand({"--json"}, {paths}, o, e), 0);
+            QCOMPARE(QJsonDocument::fromJson(out.toUtf8()).object().value("ok").toBool(), true);
+            QVERIFY2(!readPause(pauseFilePath(paths.appState)).present, qPrintable(c.name));
+            QVERIFY2(calls(dir.path()).isEmpty(), qPrintable(c.name));
+            QCOMPARE(readBytes(identityHoldPath(paths.appState)), held);
+        }
+        QVERIFY(clearIdentityHold(paths.appState));
+        QVERIFY(writePause(pauseFilePath(paths.appState), pause));
+        QCOMPARE(runResumeCommand({}, {paths}, o, e), 0);
+        QCOMPARE(calls(dir.path()), QStringList{"systemctl --user start --no-block drive-sync.service"});
+    }
+
+    // fix --start refuses before fix.json is written; the other fix actions
+    // are not held (a fix that waits can still be cancelled).
+    void fixStartRefusesAHeldAccount()
+    {
+        QTemporaryDir dir;
+        const FixSetup s = makeFixSetup(dir.path());
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        for (const HoldCase &c : holdCases(s.paths.proc, now)) {
+            QString error;
+            QVERIFY2(writeIdentityHold(s.paths.appState, c.hold, &error), qPrintable(error));
+            QCOMPARE(fixCommand(s, {"--start"}), c.refusal);
+            QVERIFY2(!fixPresent(s.paths.appState), qPrintable(c.name));
+            QVERIFY2(calls(dir.path()).filter(" start ").isEmpty(), qPrintable(c.name));
+        }
+        QVERIFY(writeFix(s.paths.appState, fixAt("confirm")));
+        QCOMPARE(fixCommand(s, {"--cancel"}), QString());
+        QVERIFY(!fixPresent(s.paths.appState));
+        QVERIFY(clearIdentityHold(s.paths.appState));
+        QCOMPARE(fixCommand(s, {"--start"}), QString());
+        QVERIFY(fixPresent(s.paths.appState));
+        QVERIFY(calls(dir.path()).contains("systemctl --user start --no-block drive-sync-fix.service"));
+    }
+
+    // A hold found before a fix-run step stops the fix there, failed with
+    // the hold's reason, before any rclone call; the fix's own retry then
+    // starts that step again once the hold is gone.
+    void fixRunStepStopsWhileHeld()
+    {
+        QTemporaryDir dir;
+        const FixSetup s = makeFixSetup(dir.path());
+        // Listings in the work dir, so a stop at finishing stays at finishing.
+        const QString session = s.config.workDir + "/" + bisyncSessionName(s.config.remote, s.config.localPath);
+        QVERIFY(write(session + ".path1.lst", "# bisync listing v1\n"));
+        QVERIFY(write(session + ".path2.lst", "# bisync listing v1\n"));
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        for (const QString &step : {QString("preparing"), QString("base"), QString("finishing")}) {
+            for (const HoldCase &c : holdCases(s.paths.proc, now)) {
+                const QString name = step + ", " + c.name;
+                QString error;
+                QVERIFY2(writeIdentityHold(s.paths.appState, c.hold, &error), qPrintable(error));
+                QVERIFY(writeFix(s.paths.appState, fixAt(step)));
+                QCOMPARE(runFixUnit(s.paths, s.config, s.tools, s.notify), 1);
+                const FixState state = readFix(s.paths.appState);
+                QCOMPARE(state.step, QString("failed"));
+                QCOMPARE(state.failedStep, step);
+                QVERIFY2(state.error == c.refusal, qPrintable(name + ": " + state.error));
+                QVERIFY2(calls(dir.path()).filter(QRegularExpression("^rclone ")).isEmpty(), qPrintable(name));
+            }
+        }
+        // With no hold the same fix gets past its first step.
+        QVERIFY(clearIdentityHold(s.paths.appState));
+        QVERIFY(writeFix(s.paths.appState, fixAt("preparing")));
+        QCOMPARE(runFixUnit(s.paths, s.config, s.tools, s.notify), 0);
+        QCOMPARE(readFix(s.paths.appState).step, QString("confirm"));
+        QVERIFY(!calls(dir.path()).filter(QRegularExpression("^rclone ")).isEmpty());
+    }
+
+    void foldersRefusesAHeldAccount()
+    {
+        QTemporaryDir dir;
+        const SettingsFixture s = makeSettingsFixture(dir.path());
+        const QJsonArray listing{QJsonObject{{"Path", "Old"}, {"Name", "Old"}, {"IsDir", true}}};
+        QVERIFY(write(dir.filePath("lsjson.json"), QJsonDocument(listing).toJson()));
+        const QString rclone = fakeFoldersRclone(dir.path());
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        for (const HoldCase &c : holdCases(s.fix.paths.proc, now)) {
+            QString error;
+            QVERIFY2(writeIdentityHold(s.fix.paths.appState, c.hold, &error), qPrintable(error));
+            for (const QStringList &arguments : {QStringList{"Work"}, QStringList{"--remote", "drive-sync:"}}) {
+                const auto [code, answer] = foldersCommand(s.fix.paths, rclone, arguments);
+                QCOMPARE(code, 1);
+                QCOMPARE(answer.value("error").toString(), c.refusal);
+            }
+            QVERIFY2(rcloneCalls(dir.path()).isEmpty(), qPrintable(c.name));
+        }
+        QVERIFY(clearIdentityHold(s.fix.paths.appState));
+        const auto [code, answer] = foldersCommand(s.fix.paths, rclone, {"Work"});
+        QVERIFY2(code == 0, qPrintable(answer.value("error").toString()));
+        QCOMPARE(rcloneCalls(dir.path()).size(), 1);
+    }
+
+    // Settings changes that need a resync go through fix --start, which
+    // refuses, and leave nothing behind (no mark, no folder made for them);
+    // the interval and the guard reach nothing of the remote and still save.
+    void settingsFolderChangeRefusedWhileHeld()
+    {
+        QTemporaryDir dir;
+        const SettingsFixture s = makeSettingsFixture(dir.path());
+        const QByteArray configBefore = readBytes(s.fix.paths.config);
+        const QByteArray filtersBefore = readBytes(s.fix.config.filtersFile);
+        QVERIFY(write(dir.filePath("new-filters.txt"), "- .git/**\n- *.iso\n"));
+        const QString other = dir.filePath("Other/Drive");
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const QList<HoldCase> cases = holdCases(s.fix.paths.proc, now);
+        for (const HoldCase &c : cases) {
+            QString error;
+            QVERIFY2(writeIdentityHold(s.fix.paths.appState, c.hold, &error), qPrintable(error));
+            for (const QStringList &change :
+                 {QStringList{"--folder", other}, QStringList{"--filters", dir.filePath("new-filters.txt")},
+                  QStringList{"--skip", "Photos"}}) {
+                const QString name = c.name + ", " + change.join(' ');
+                const auto [code, answer] = settingsCommand(s, change);
+                QCOMPARE(code, 1);
+                QVERIFY2(answer.value("error").toString() == c.refusal,
+                         qPrintable(name + ": " + answer.value("error").toString()));
+                QVERIFY2(!fixPresent(s.fix.paths.appState), qPrintable(name));
+                QVERIFY2(!QFile::exists(settingsChangeMarkPath(s.fix.paths.appState)), qPrintable(name));
+                QVERIFY2(!QFileInfo::exists(dir.filePath("Other")), qPrintable(name));
+                QCOMPARE(readBytes(s.fix.paths.config), configBefore);
+                QCOMPARE(readBytes(s.fix.config.filtersFile), filtersBefore);
+            }
+            QVERIFY2(calls(dir.path()).filter(" start ").isEmpty(), qPrintable(c.name));
+        }
+        QString error;
+        QVERIFY(writeIdentityHold(s.fix.paths.appState, cases.first().hold, &error));
+        const auto interval = settingsCommand(s, {"--interval", "30"});
+        QVERIFY2(interval.first == 0, qPrintable(interval.second.value("error").toString()));
+        QCOMPARE(loadSyncConfig(s.fix.paths.config, &error)->intervalMinutes, 30);
+        const auto guard = settingsCommand(s, {"--max-delete", "10"});
+        QVERIFY2(guard.first == 0, qPrintable(guard.second.value("error").toString()));
+        QCOMPARE(configuredMaxDelete(loadSyncConfig(s.fix.paths.config, &error)->rcloneFlags), 10);
+        QVERIFY(!fixPresent(s.fix.paths.appState));
+        // With no hold the folder change starts its fix.
+        QVERIFY(clearIdentityHold(s.fix.paths.appState));
+        const auto moved = settingsCommand(s, {"--folder", other});
+        QVERIFY2(moved.first == 0, qPrintable(moved.second.value("error").toString()));
+        QVERIFY(moved.second.value("fixStarted").toBool());
+    }
+
+    // deletes --allow refuses before its mark is written; --list reads only
+    // the log, so it still answers.
+    void deletesAllowRefusedWhileHeld()
+    {
+        QTemporaryDir dir;
+        const BackendPaths paths = controlPaths(dir.path(), true);
+        const QDateTime start = QDateTime::currentDateTime().addSecs(-300);
+        QVERIFY(write(paths.log, (successfulRun(start.addSecs(-900), 480)
+                                  + abortedRun(start, {}, numberedFiles("f%1.txt", 11), 21))
+                                     .toUtf8()));
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        for (const HoldCase &c : holdCases(paths.proc, now)) {
+            QString error;
+            QVERIFY2(writeIdentityHold(paths.appState, c.hold, &error), qPrintable(error));
+            const QJsonObject answer = deletesCommand(paths, {"--allow", "11"});
+            QCOMPARE(answer.value("ok").toBool(), false);
+            QCOMPARE(answer.value("error").toString(), c.refusal);
+            QVERIFY2(!QFile::exists(allowDeletesPath(paths.appState)), qPrintable(c.name));
+            QVERIFY2(calls(dir.path()).isEmpty(), qPrintable(c.name));
+            QCOMPARE(deletesCommand(paths, {"--list"}).value("count").toInt(), 11);
+        }
+        // A fix stopped at that guard stop is held the same way.
+        FixState failed = fixAt("failed");
+        failed.failedStep = "finishing";
+        failed.error = R"(Safety abort: too many deletes (>5%, 11 of 21) on Path2 "/home/someone/Drive/". Run with --force if desired.)";
+        QVERIFY(writeFix(paths.appState, failed));
+        QCOMPARE(deletesCommand(paths, {"--allow", "11"}).value("error").toString(),
+                 holdCases(paths.proc, now).last().refusal);
+        QCOMPARE(readFix(paths.appState).step, QString("failed"));
+        QVERIFY(clearFix(paths.appState));
+        QVERIFY(clearIdentityHold(paths.appState));
+        QCOMPARE(deletesCommand(paths, {"--allow", "11"}).value("ok").toBool(), true);
+        QCOMPARE(calls(dir.path()), QStringList{"systemctl --user start --no-block drive-sync.service"});
+    }
+
+    void pauseWorksWhileHeld()
+    {
+        QTemporaryDir dir;
+        const BackendPaths paths = controlPaths(dir.path(), true);
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        QString out, err;
+        QTextStream o(&out), e(&err);
+        for (const HoldCase &c : holdCases(paths.proc, now)) {
+            QString error;
+            QVERIFY2(writeIdentityHold(paths.appState, c.hold, &error), qPrintable(error));
+            const QByteArray held = readBytes(identityHoldPath(paths.appState));
+            out.clear();
+            QCOMPARE(runPauseCommand({"--minutes", "60", "--json"}, {paths}, now, o, e), 0);
+            QCOMPARE(QJsonDocument::fromJson(out.toUtf8()).object().value("ok").toBool(), true);
+            QVERIFY2(readPause(pauseFilePath(paths.appState)).present, qPrintable(c.name));
+            QVERIFY(clearPause(pauseFilePath(paths.appState)));
+            QCOMPARE(readBytes(identityHoldPath(paths.appState)), held);
+        }
+        QVERIFY(calls(dir.path()).isEmpty());
+    }
+
+    // status and accounts read and report; neither is held.
+    void statusAndAccountsAreNotHeld()
+    {
+        QTemporaryDir dir;
+        const QDateTime now = QDateTime::currentDateTime();
+        AccountRoots roots = accountRoots(dir.path());
+        roots.home = dir.path();
+        QVERIFY(makeLabelledAccount(roots, dir.path(), "account1", "Drive", successfulRun(now.addSecs(-400), 300)));
+        roots.base.systemctl = fakeSystemctl(dir.path(), now.addSecs(-400));
+        const QList<BackendPaths> accounts = resolveAccounts(roots).accounts;
+        QCOMPARE(accounts.size(), 1);
+        for (const HoldCase &c : holdCases(accounts.first().proc, now.toUTC())) {
+            QString error;
+            QVERIFY2(writeIdentityHold(accounts.first().appState, c.hold, &error), qPrintable(error));
+            const StatusAnswer status = statusOf({"--json"}, accounts);
+            QCOMPARE(status.code, 0);
+            QCOMPARE(QJsonDocument::fromJson(status.out.toUtf8()).object().value("status").toString(),
+                     QString(c.name == "live pending" ? "ok" : "accountHeld"));
+            QString text, errors;
+            {
+                QTextStream out(&text);
+                QTextStream err(&errors);
+                QCOMPARE(runAccountsCommand({"--json"}, roots, TakeoverPaths{}, out, err), 0);
+            }
+            const QJsonArray listed = QJsonDocument::fromJson(text.toUtf8()).object().value("accounts").toArray();
+            QCOMPARE(listed.size(), 1);
+            QCOMPARE(listed.at(0).toObject().value("id").toString(), QString("account1"));
+        }
+    }
+
+    // signin is how a hold is lifted, so the hold never refuses it. A sign-in
+    // again in legacy mode (which has no identity check) goes through with
+    // each hold present and leaves it as it was, and identityHoldRefusal is
+    // called only where the held commands live, never in signin.cpp,
+    // statuscommand.cpp or accountmove.cpp.
+    void signinIsNotHeld()
+    {
+        QTemporaryDir dir;
+        BackendPaths paths = controlPaths(dir.path(), true);
+        paths.config = dir.filePath("config.json");
+        SyncConfig config = oldUnitConfig();
+        config.runOnlyWhen.clear();
+        QString error;
+        QVERIFY(saveSyncConfig(paths.config, config, &error));
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        for (const HoldCase &c : holdCases(paths.proc, now)) {
+            QVERIFY2(writeIdentityHold(paths.appState, c.hold, &error), qPrintable(error));
+            const QByteArray held = readBytes(identityHoldPath(paths.appState));
+            QFile::remove(dir.filePath("rclone-calls.log"));
+            const CommandResult r = signInCommand(paths, signInTools(dir.path()), {"--json"});
+            QVERIFY2(r.code == 0, qPrintable(c.name + ": " + r.out + r.err));
+            QVERIFY2(!r.out.contains(c.refusal) && !r.err.contains(c.refusal), qPrintable(c.name));
+            bool refreshed = false;
+            for (const QStringList &call : rcloneCalls(dir.path()))
+                refreshed = refreshed || call.mid(0, 2) == QStringList({"config", "update"});
+            QVERIFY2(refreshed, qPrintable(c.name));
+            QCOMPARE(readBytes(identityHoldPath(paths.appState)), held);
+        }
+
+        QStringList callers;
+        const QDir sources(QString(SRCDIR) + "/../src");
+        for (const QString &name : sources.entryList({"*.cpp"}, QDir::Files, QDir::Name))
+            if (readBytes(sources.filePath(name)).contains("identityHoldRefusal("))
+                callers << name;
+        QCOMPARE(callers, (QStringList{"blockeddeletes.cpp", "controlcommands.cpp", "fixcommand.cpp", "identity.cpp",
+                                       "selectivesync.cpp"}));
+    }
+
+    // Step 5.3, Task 6: after a run that worked, notify (the service's
+    // ExecStopPost) writes account1's record and stores its My Drive root
+    // id, read from the account's own rclone.conf with none of its bisync
+    // flags. The id lives in the record and nowhere else: no card, no other
+    // file. main gives notify its tools. A record that names another remote
+    // than the config lists nothing and stores nothing.
+    void notifyStoresTheRootIdAfterASuccess()
+    {
+        QTemporaryDir dir;
+        QTemporaryDir cardsDir;
+        const IdentityAccount account = identityAccount(dir.path());
+        QVERIFY(!account.paths.accountRecord.isEmpty());
+        QVERIFY(account.paths.accountsMode);
+        const NotifierPaths cards = fakeNotifier(cardsDir.path());
+        QCOMPARE(runNotifyCommand("success", account.paths, cards, QDateTime::currentDateTimeUtc(), account.tools), 0);
+        QString error;
+        const auto record = readAccountRecord(account.paths.accountRecord, &error);
+        QVERIFY2(record, qPrintable(error));
+        QCOMPARE(record->remote, QString("gdrive"));
+        QCOMPARE(record->rcloneConfig, account.rcloneConf);
+        // gdrive: with the shipped id is no remote DriveSync made (review fix 1).
+        QCOMPARE(record->madeByDriveSync, false);
+        QCOMPARE(record->client, QString("other"));
+        QCOMPARE(record->driveRootId, QString(kMadeUpRootId));
+        const QStringList config{"--config", account.rcloneConf};
+        QCOMPARE(rcloneCalls(dir.path()),
+                 (QList<QStringList>{QStringList{"config", "dump"} + config, QStringList{"config", "dump"} + config,
+                                     QStringList{"-vv", "lsjson", "gdrive:", "--max-depth", "1", "--dirs-only",
+                                                 "--low-level-retries", "1"}
+                                         + config}));
+        QVERIFY(!QFileInfo::exists(identityReadPath(account.paths.appState)));
+        QVERIFY(!QFileInfo::exists(identityHoldPath(account.paths.appState)));
+        QVERIFY(readBytes(cardsDir.filePath("calls.log")).isEmpty());
+        QDirIterator files(dir.path(), QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+        while (files.hasNext()) {
+            const QString file = files.next();
+            if (file != account.paths.accountRecord && file != dir.filePath("vv-stderr"))
+                QVERIFY2(!readBytes(file).contains(kMadeUpRootId), qPrintable(file));
+        }
+        QVERIFY(readBytes(QString(SRCDIR) + "/../src/main.cpp")
+                    .contains("runNotifyCommand(qEnvironmentVariable(\"SERVICE_RESULT\"), paths, tools, now, identity)"));
+
+        // Another remote, then another rclone.conf, than the config's.
+        AccountRecord otherRemote;
+        otherRemote.remote = "work";
+        otherRemote.rcloneConfig = account.rcloneConf;
+        otherRemote.client = "other";
+        AccountRecord otherFile = otherRemote;
+        otherFile.remote = "gdrive";
+        otherFile.rcloneConfig.clear();
+        for (const AccountRecord &stale : {otherRemote, otherFile}) {
+            QTemporaryDir other;
+            const IdentityAccount elsewhere = identityAccount(other.path());
+            QVERIFY2(writeAccountRecord(elsewhere.paths.accountRecord, stale, &error), qPrintable(error));
+            const QByteArray before = readBytes(elsewhere.paths.accountRecord);
+            QCOMPARE(runNotifyCommand("success", elsewhere.paths, cards, QDateTime::currentDateTimeUtc(), elsewhere.tools),
+                     0);
+            QCOMPARE(identityReads(other.path()), 0);
+            QCOMPARE(readBytes(elsewhere.paths.accountRecord), before);
+            const auto attempt = readIdentityAttempt(elsewhere.paths.appState);
+            QVERIFY(attempt);
+            QCOMPARE(attempt->error, QString("the account record names another remote than the account's config"));
+        }
+        QVERIFY(readBytes(cardsDir.filePath("calls.log")).isEmpty());
+    }
+
+    // A run that failed, or a tick skipped on purpose, proves nothing about
+    // the token: no record, no rclone call, no file of the identity.
+    void notifyReadsNothingAfterAFailure()
+    {
+        for (const QString &result :
+             {QString("exit-code"), QString("exec-condition"), QString("timeout"), QString("signal"), QString()}) {
+            QTemporaryDir dir;
+            QTemporaryDir cardsDir;
+            const IdentityAccount account = identityAccount(dir.path());
+            QCOMPARE(runNotifyCommand(result, account.paths, fakeNotifier(cardsDir.path()),
+                                      QDateTime::currentDateTimeUtc(), account.tools),
+                     0);
+            QVERIFY2(rcloneCalls(dir.path()).isEmpty(), qPrintable(result));
+            QVERIFY2(!QFileInfo::exists(account.paths.accountRecord), qPrintable(result));
+            QVERIFY2(!QFileInfo::exists(identityReadPath(account.paths.appState)), qPrintable(result));
+            QVERIFY2(!QFileInfo::exists(account.paths.appState + "/identity.lock"), qPrintable(result));
+        }
+    }
+
+    // A first read that fails is "not stored yet": the try is kept with its
+    // error, and a later successful run reads again only once the try is an
+    // hour old. The read that stores the id removes it, and from then on no
+    // run calls rclone for it. A try ahead of now (a clock that went back)
+    // or a try file that does not read is due at once; a record that does
+    // not read is a try too, paced the same way.
+    void notifyReadsOncePerHourUntilStored()
+    {
+        QTemporaryDir dir;
+        QTemporaryDir cardsDir;
+        const IdentityAccount account = identityAccount(dir.path());
+        const NotifierPaths cards = fakeNotifier(cardsDir.path());
+        QVERIFY(write(dir.filePath("vv-exit"), "1"));
+        QVERIFY(write(dir.filePath("vv-stderr"), "2026/11/21 16:05:37 CRITICAL: Failed to create file system for "
+                                                 "\"gdrive:\": couldn't find root directory ID: couldn't fetch token\n"));
+        const QString failure = "rclone failed: Failed to create file system for \"gdrive:\": couldn't find root "
+                                "directory ID: couldn't fetch token";
+        const QDateTime now = QDateTime::fromSecsSinceEpoch(QDateTime::currentSecsSinceEpoch(), QTimeZone::UTC);
+        const auto notifyAt = [&](qint64 seconds) {
+            return runNotifyCommand("success", account.paths, cards, now.addSecs(seconds), account.tools);
+        };
+        const QString tryFile = identityReadPath(account.paths.appState);
+        QCOMPARE(notifyAt(0), 0);
+        QCOMPARE(identityReads(dir.path()), 1);
+        const QJsonObject tried = QJsonDocument::fromJson(readBytes(tryFile)).object();
+        QCOMPARE(tried.keys(), (QStringList{"error", "tried", "version"}));
+        QCOMPARE(tried.value("version").toInt(), 1);
+        QCOMPARE(tried.value("tried").toInteger(), now.toSecsSinceEpoch());
+        QCOMPARE(tried.value("error").toString(), failure);
+        QString error;
+        auto record = readAccountRecord(account.paths.accountRecord, &error);
+        QVERIFY2(record, qPrintable(error));
+        QVERIFY(record->driveRootId.isEmpty());
+        const QByteArray firstTry = readBytes(tryFile);
+        const qsizetype callsAfterFirst = rcloneCalls(dir.path()).size();
+        for (qint64 seconds : {900, 1800, 3599}) {
+            QCOMPARE(notifyAt(seconds), 0);
+            QCOMPARE(rcloneCalls(dir.path()).size(), callsAfterFirst);
+            QCOMPARE(readBytes(tryFile), firstTry);
+        }
+        QCOMPARE(notifyAt(3600), 0);
+        QCOMPARE(identityReads(dir.path()), 2);
+        auto attempt = readIdentityAttempt(account.paths.appState);
+        QVERIFY(attempt);
+        QCOMPARE(attempt->tried, now.addSecs(3600));
+        QCOMPARE(attempt->error, failure);
+
+        // Drive answers again: the next read due stores the id.
+        QVERIFY(QFile::remove(dir.filePath("vv-exit")));
+        QVERIFY(write(dir.filePath("vv-stderr"), rootIdLine(kMadeUpRootId)));
+        QCOMPARE(notifyAt(4500), 0);
+        QCOMPARE(identityReads(dir.path()), 2);
+        QCOMPARE(notifyAt(7200), 0);
+        QCOMPARE(identityReads(dir.path()), 3);
+        record = readAccountRecord(account.paths.accountRecord, &error);
+        QVERIFY2(record, qPrintable(error));
+        QCOMPARE(record->driveRootId, QString(kMadeUpRootId));
+        QVERIFY(!QFileInfo::exists(tryFile));
+        const qsizetype callsWhenStored = rcloneCalls(dir.path()).size();
+        for (qint64 seconds : {8100, 14400, 90000})
+            QCOMPARE(notifyAt(seconds), 0);
+        QCOMPARE(rcloneCalls(dir.path()).size(), callsWhenStored);
+
+        // Due at once: a try ahead of now, and try files that do not read.
+        const QList<QByteArray> unreadable{
+            QJsonDocument(QJsonObject{{"version", 1},
+                                      {"tried", now.addSecs(86400).toSecsSinceEpoch()},
+                                      {"error", "rclone printed no My Drive root id"}})
+                .toJson(QJsonDocument::Compact),
+            "not json",
+            QJsonDocument(QJsonObject{{"version", 2}, {"tried", now.toSecsSinceEpoch()}, {"error", "x"}})
+                .toJson(QJsonDocument::Compact),
+            QJsonDocument(QJsonObject{{"version", 1}, {"error", "x"}}).toJson(QJsonDocument::Compact)};
+        for (const QByteArray &bytes : unreadable) {
+            QTemporaryDir other;
+            const IdentityAccount due = identityAccount(other.path());
+            QVERIFY(QDir().mkpath(due.paths.appState));
+            QVERIFY(write(identityReadPath(due.paths.appState), bytes));
+            QCOMPARE(runNotifyCommand("success", due.paths, cards, now, due.tools), 0);
+            QVERIFY2(identityReads(other.path()) == 1, bytes.constData());
+            record = readAccountRecord(due.paths.accountRecord, &error);
+            QVERIFY2(record && record->driveRootId == kMadeUpRootId, bytes.constData());
+            QVERIFY2(!QFileInfo::exists(identityReadPath(due.paths.appState)), bytes.constData());
+        }
+
+        // A record that does not read: its error is the try, with no rclone
+        // call, and it is not tried again within the hour.
+        QTemporaryDir damaged;
+        const IdentityAccount broken = identityAccount(damaged.path());
+        QVERIFY(write(broken.paths.accountRecord, "{\"version\": 1, \"remote\": \"gdr"));
+        QCOMPARE(runNotifyCommand("success", broken.paths, cards, now, broken.tools), 0);
+        QVERIFY(rcloneCalls(damaged.path()).isEmpty());
+        attempt = readIdentityAttempt(broken.paths.appState);
+        QVERIFY(attempt);
+        QVERIFY2(attempt->error.startsWith(broken.paths.accountRecord + " is not a JSON object"),
+                 qPrintable(attempt->error));
+        QCOMPARE(attempt->tried, now);
+        const QByteArray brokenTry = readBytes(identityReadPath(broken.paths.appState));
+        QCOMPARE(runNotifyCommand("success", broken.paths, cards, now.addSecs(1800), broken.tools), 0);
+        QCOMPARE(readBytes(identityReadPath(broken.paths.appState)), brokenTry);
+        QCOMPARE(readBytes(broken.paths.accountRecord), QByteArray("{\"version\": 1, \"remote\": \"gdr"));
+        QVERIFY(readBytes(cardsDir.filePath("calls.log")).isEmpty());
+    }
+
+    // A first read that fails, whatever the reason, holds nothing and sends
+    // no card: the account syncs on, and the try says why.
+    void notifyNeverHoldsOnAFailedRead()
+    {
+        struct Failure {
+            QString name;
+            std::function<void(const QString &dir, NotifyIdentityTools *tools)> make;
+            QString error;
+        };
+        const QList<Failure> failures{
+            {"listing fails",
+             [](const QString &dir, NotifyIdentityTools *) {
+                 write(dir + "/vv-exit", "1");
+                 write(dir + "/vv-stderr", "2026/11/21 16:05:37 CRITICAL: Failed to create file system for "
+                                           "\"gdrive:\": couldn't fetch token\n");
+             },
+             "rclone failed: Failed to create file system for \"gdrive:\": couldn't fetch token"},
+            {"no root line",
+             [](const QString &dir, NotifyIdentityTools *) {
+                 write(dir + "/vv-stderr", "2026/11/21 16:05:37 DEBUG : Creating backend with remote \"gdrive:\"\n");
+             },
+             "rclone printed no My Drive root id"},
+            {"root_folder_id",
+             [](const QString &dir, NotifyIdentityTools *) {
+                 QJsonObject section = shippedSection();
+                 section.insert("root_folder_id", "0ASomeFolder123456");
+                 writeDump(dir, QJsonObject{{"gdrive", section}});
+             },
+             "the remote gdrive sets root_folder_id, so DriveSync cannot tell which Google account it syncs with"},
+            {"dump not json", [](const QString &dir, NotifyIdentityTools *) { write(dir + "/dump", "not json"); },
+             "rclone config dump did not print a JSON object"},
+            {"no rclone",
+             [](const QString &, NotifyIdentityTools *tools) {
+                 tools->record.rclone.clear();
+                 tools->identity.rclone.clear();
+             },
+             "rclone was not found on PATH"},
+        };
+        for (const Failure &failure : failures) {
+            QTemporaryDir dir;
+            QTemporaryDir cardsDir;
+            IdentityAccount account = identityAccount(dir.path());
+            failure.make(dir.path(), &account.tools);
+            const QDateTime now = QDateTime::currentDateTimeUtc();
+            QCOMPARE(runNotifyCommand("success", account.paths, fakeNotifier(cardsDir.path()), now, account.tools), 0);
+            QVERIFY2(!QFileInfo::exists(identityHoldPath(account.paths.appState)), qPrintable(failure.name));
+            QVERIFY2(identityHoldRefusal(account.paths, now).isEmpty(), qPrintable(failure.name));
+            QVERIFY2(readBytes(cardsDir.filePath("calls.log")).isEmpty(), qPrintable(failure.name));
+            const auto attempt = readIdentityAttempt(account.paths.appState);
+            QVERIFY2(attempt, qPrintable(failure.name));
+            QCOMPARE(attempt->error, failure.error);
+            QString error;
+            const auto record = readAccountRecord(account.paths.accountRecord, &error);
+            QVERIFY2(!record || record->driveRootId.isEmpty(), qPrintable(failure.name));
+        }
+    }
+
+    // A record that holds a root id ends the first read: no rclone call, no
+    // lock file, no try, even with an old try file left beside it.
+    void notifyLeavesAStoredIdAlone()
+    {
+        QTemporaryDir dir;
+        QTemporaryDir cardsDir;
+        const IdentityAccount account = identityAccount(dir.path());
+        AccountRecord stored;
+        stored.remote = "gdrive";
+        stored.rcloneConfig = account.rcloneConf;
+        stored.client = "shipped";
+        stored.madeByDriveSync = true;
+        stored.driveRootId = "0AStoredBeforeIt99";
+        QString error;
+        QVERIFY2(writeAccountRecord(account.paths.accountRecord, stored, &error), qPrintable(error));
+        const QByteArray before = readBytes(account.paths.accountRecord);
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        QVERIFY(writeIdentityTry(account.paths.appState, QJsonObject{{"version", 1},
+                                                                     {"tried", now.addSecs(-7200).toSecsSinceEpoch()},
+                                                                     {"error", "rclone printed no My Drive root id"}}));
+        const QByteArray oldTry = readBytes(identityReadPath(account.paths.appState));
+        for (qint64 seconds : {0, 3600, 86400})
+            QCOMPARE(runNotifyCommand("success", account.paths, fakeNotifier(cardsDir.path()), now.addSecs(seconds),
+                                      account.tools),
+                     0);
+        QVERIFY(rcloneCalls(dir.path()).isEmpty());
+        QCOMPARE(readBytes(account.paths.accountRecord), before);
+        QCOMPARE(readBytes(identityReadPath(account.paths.appState)), oldTry);
+        QVERIFY(!QFileInfo::exists(account.paths.appState + "/identity.lock"));
+    }
+
+    // Legacy mode writes nothing of this step: no record, no try, no lock,
+    // no accounts/ folder (which would flip the resolver to accounts mode
+    // with no account), and no rclone call. Paths built by hand neither.
+    void notifyReadsNothingInLegacyMode()
+    {
+        QTemporaryDir dir;
+        QTemporaryDir cardsDir;
+        const AccountRoots roots = accountRoots(dir.path());
+        QVERIFY(writeAccountConfig(roots.configRoot + "/config.json", dir.filePath("Drive"),
+                                   dir.filePath("drive-sync.log")));
+        const AccountSet set = resolveAccounts(roots);
+        QCOMPARE(set.mode, QString("legacy"));
+        QCOMPARE(set.accounts.size(), 1);
+        BackendPaths paths = set.accounts.first();
+        QVERIFY(!paths.accountsMode);
+        const NotifyIdentityTools tools{recordTools(dir.path()), identityTools(dir.path())};
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", shippedSection()}}));
+        QVERIFY(write(dir.filePath("vv-stderr"), rootIdLine(kMadeUpRootId)));
+        const NotifierPaths cards = fakeNotifier(cardsDir.path());
+        QCOMPARE(runNotifyCommand("success", paths, cards, QDateTime::currentDateTimeUtc(), tools), 0);
+        // In accounts mode by its flag alone, with no record path.
+        paths.accountsMode = true;
+        QCOMPARE(runNotifyCommand("success", paths, cards, QDateTime::currentDateTimeUtc(), tools), 0);
+        BackendPaths byHand = controlPaths(dir.filePath("hand"), true);
+        byHand.config = roots.configRoot + "/config.json";
+        QCOMPARE(runNotifyCommand("success", byHand, cards, QDateTime::currentDateTimeUtc(), tools), 0);
+        QVERIFY(rcloneCalls(dir.path()).isEmpty());
+        QVERIFY(!QFileInfo::exists(roots.configRoot + "/accounts"));
+        QDirIterator files(dir.path(), QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+        while (files.hasNext()) {
+            const QString name = QFileInfo(files.next()).fileName();
+            QVERIFY2(name != "account.json" && name != "identity-read.json" && name != "identity.lock", qPrintable(name));
+        }
+        QCOMPARE(resolveAccounts(roots).mode, QString("legacy"));
+    }
+
+    // Nothing is read while anything else may work on the account or its
+    // token: a fix, any identity hold (a live sign-in's included), the move
+    // to accounts, a takeover, or another identity operation holding the
+    // identity lock. Without them, the same tools read and store.
+    void notifyReadsNothingWhileAFixOrAHold()
+    {
+        QTemporaryDir dir;
+        QTemporaryDir cardsDir;
+        const IdentityAccount account = identityAccount(dir.path());
+        const NotifierPaths cards = fakeNotifier(cardsDir.path());
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const QString appState = account.paths.appState;
+        QVERIFY(QDir().mkpath(appState));
+        const auto readsNothing = [&](const QString &name) {
+            QCOMPARE(runNotifyCommand("success", account.paths, cards, now, account.tools), 0);
+            QVERIFY2(rcloneCalls(dir.path()).isEmpty(), qPrintable(name));
+            QVERIFY2(!QFileInfo::exists(account.paths.accountRecord), qPrintable(name));
+            QVERIFY2(!QFileInfo::exists(identityReadPath(appState)), qPrintable(name));
+        };
+
+        FixState fix;
+        fix.step = "confirm";
+        fix.started = fix.stepStarted = now;
+        QVERIFY(writeFix(appState, fix));
+        readsNothing("fix");
+        QVERIFY(clearFix(appState));
+
+        for (const HoldCase &c : holdCases(account.paths.proc, now)) {
+            QString error;
+            QVERIFY2(writeIdentityHold(appState, c.hold, &error), qPrintable(error));
+            const QByteArray held = readBytes(identityHoldPath(appState));
+            readsNothing(c.name);
+            QCOMPARE(readBytes(identityHoldPath(appState)), held);
+            QVERIFY(clearIdentityHold(appState));
+        }
+
+        QVERIFY(write(migrationJournalPath(account.paths.stateRoot), "{\"version\": 1}\n"));
+        readsNothing("move");
+        QVERIFY(QFile::remove(migrationJournalPath(account.paths.stateRoot)));
+
+        QVERIFY(write(takeoverLockPath(account.paths.stateRoot), "4545\n"));
+        QVERIFY(fakeProcess(account.paths.proc, 4545, "drive-sync"));
+        readsNothing("takeover");
+        QVERIFY(QFile::remove(takeoverLockPath(account.paths.stateRoot)));
+
+        {
+            const IdentityLock busy(appState);
+            QVERIFY(busy.held());
+            readsNothing("identity lock");
+        }
+
+        QCOMPARE(runNotifyCommand("success", account.paths, cards, now, account.tools), 0);
+        QCOMPARE(identityReads(dir.path()), 1);
+        QString error;
+        const auto record = readAccountRecord(account.paths.accountRecord, &error);
+        QVERIFY2(record, qPrintable(error));
+        QCOMPARE(record->driveRootId, QString(kMadeUpRootId));
+        QVERIFY(readBytes(cardsDir.filePath("calls.log")).isEmpty());
+    }
+
+    // The read keeps notify inside the unit's 90 s stop budget (the unit
+    // sets no TimeoutStopSec, so systemd's default holds): by default each
+    // config dump gets 15 s and the listing 40 s, 70 s at worst with no
+    // record yet. A listing and a dump that never end are killed at their
+    // timeouts (1 s here, so bin/test does not wait 40 s for it) and leave a
+    // try with the fixed text, never a hold or a card.
+    void notifyReadStaysInItsBudget()
+    {
+        const NotifyIdentityTools defaults;
+        QCOMPARE(defaults.record.dumpTimeoutMs, 15000);
+        QCOMPARE(defaults.identity.dumpTimeoutMs, 15000);
+        QCOMPARE(defaults.identity.readTimeoutMs, 40000);
+        QVERIFY(defaults.record.dumpTimeoutMs + defaults.identity.dumpTimeoutMs + defaults.identity.readTimeoutMs
+                <= 70000);
+        const QByteArray unit = readBytes(QString(SRCDIR) + "/../pkgbuild/units/drive-sync@.service");
+        QVERIFY(unit.contains("ExecStopPost=-/usr/bin/drive-sync notify --account %i"));
+        QVERIFY(!unit.contains("TimeoutStopSec"));
+
+        QTemporaryDir dir;
+        QTemporaryDir cardsDir;
+        IdentityAccount account = identityAccount(dir.path());
+        // A listing that never ends; the other calls go to the fake.
+        const QString neverLists = dir.filePath("never-lists");
+        QVERIFY(write(neverLists, QString("#!/bin/sh\n"
+                                          "if [ \"$1\" = -vv ]; then echo $$ > '%1/listing-pid'; exec sleep 120; fi\n"
+                                          "exec '%1/rclone' \"$@\"\n")
+                                      .arg(dir.path())
+                                      .toUtf8()));
+        QFile::setPermissions(neverLists, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        account.tools.identity.rclone = neverLists;
+        account.tools.identity.readTimeoutMs = 1000;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        QElapsedTimer clock;
+        clock.start();
+        QCOMPARE(runNotifyCommand("success", account.paths, fakeNotifier(cardsDir.path()), now, account.tools), 0);
+        QVERIFY2(clock.elapsed() < 10000, qPrintable(QString::number(clock.elapsed())));
+        auto attempt = readIdentityAttempt(account.paths.appState);
+        QVERIFY(attempt);
+        QCOMPARE(attempt->error, QString("rclone did not answer within 1 s"));
+        const QString pid = QString::fromUtf8(readBytes(dir.filePath("listing-pid")).trimmed());
+        QVERIFY(!pid.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists("/proc/" + pid + "/cmdline")
+                                     || !readBytes("/proc/" + pid + "/cmdline").startsWith("sleep"),
+                                 5000);
+        QVERIFY(!QFileInfo::exists(identityHoldPath(account.paths.appState)));
+
+        // A config dump that never ends, before any record exists.
+        QTemporaryDir second;
+        IdentityAccount stuck = identityAccount(second.path());
+        const QString neverDumps = second.filePath("never-dumps");
+        QVERIFY(write(neverDumps, "#!/bin/sh\nexec sleep 120\n"));
+        QFile::setPermissions(neverDumps, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        stuck.tools.record.rclone = stuck.tools.identity.rclone = neverDumps;
+        stuck.tools.record.dumpTimeoutMs = stuck.tools.identity.dumpTimeoutMs = 1000;
+        clock.restart();
+        QCOMPARE(runNotifyCommand("success", stuck.paths, fakeNotifier(cardsDir.path()), now, stuck.tools), 0);
+        QVERIFY2(clock.elapsed() < 10000, qPrintable(QString::number(clock.elapsed())));
+        attempt = readIdentityAttempt(stuck.paths.appState);
+        QVERIFY(attempt);
+        QCOMPARE(attempt->error, QString("rclone config dump did not answer within 1 s"));
+        QVERIFY(!QFileInfo::exists(stuck.paths.accountRecord));
+        QVERIFY(!QFileInfo::exists(identityHoldPath(stuck.paths.appState)));
+        QVERIFY(readBytes(cardsDir.filePath("calls.log")).isEmpty());
+    }
+
+    // drive-sync accounts says what each account knows of its identity:
+    // stored, not stored yet (the last try's error and time) or not read
+    // yet, in the text and the JSON, never the id; and reads no rclone.
+    void accountsListsTheIdentity()
+    {
+        QTemporaryDir dir;
+        AccountRoots roots = accountRoots(dir.path());
+        roots.home = dir.path();
+        QVERIFY(makeLabelledAccount(roots, dir.path(), "account1", "Drive", QString()));
+        QVERIFY(makeLabelledAccount(roots, dir.path(), "account2", "Drive2", QString()));
+        QVERIFY(makeLabelledAccount(roots, dir.path(), "account3", "Drive3", QString()));
+        QVERIFY(makeLabelledAccount(roots, dir.path(), "account4", "Drive4", QString()));
+        const AccountSet set = resolveAccounts(roots);
+        QCOMPARE(set.accounts.size(), 4);
+        AccountRecord record;
+        record.remote = "gdrive";
+        record.client = "shipped";
+        record.madeByDriveSync = true;
+        record.driveRootId = kMadeUpRootId;
+        QString error;
+        QVERIFY2(writeAccountRecord(set.accounts.at(0).accountRecord, record, &error), qPrintable(error));
+        record.driveRootId.clear();
+        QVERIFY2(writeAccountRecord(set.accounts.at(1).accountRecord, record, &error), qPrintable(error));
+        const QDateTime tried = QDateTime::fromSecsSinceEpoch(1795000000, QTimeZone::UTC);
+        QVERIFY(writeIdentityTry(set.accounts.at(1).appState,
+                                 QJsonObject{{"version", 1},
+                                             {"tried", tried.toSecsSinceEpoch()},
+                                             {"error", "rclone printed no My Drive root id"}}));
+        // account3 has no record and no try; account4 a record that does not
+        // read and no try yet.
+        QVERIFY(write(set.accounts.at(3).accountRecord, "{\"version\": 1, \"remote\": \"gdr"));
+        // A try beside a stored id: the record wins.
+        QVERIFY(writeIdentityTry(set.accounts.at(0).appState,
+                                 QJsonObject{{"version", 1}, {"tried", tried.toSecsSinceEpoch()}, {"error", "old"}}));
+
+        const auto accounts = [&](const QStringList &arguments, const AccountRoots &over) {
+            QString output, errors;
+            QTextStream out(&output);
+            QTextStream err(&errors);
+            const int code = runAccountsCommand(arguments, over, TakeoverPaths{}, out, err);
+            out.flush();
+            err.flush();
+            return std::make_pair(code, output + errors);
+        };
+        const auto [textCode, text] = accounts({}, roots);
+        QCOMPARE(textCode, 0);
+        QVERIFY2(text.contains("account1  Drive  " + dir.filePath("Drive") + "  identity stored\n"), qPrintable(text));
+        QVERIFY2(text.contains("account2  Drive2  " + dir.filePath("Drive2")
+                               + "  identity not stored yet (rclone printed no My Drive root id, tried "
+                               + tried.toLocalTime().toString("yyyy/MM/dd HH:mm") + ")\n"),
+                 qPrintable(text));
+        QVERIFY2(text.contains("account3  Drive3  " + dir.filePath("Drive3") + "  identity not read yet\n"),
+                 qPrintable(text));
+        QVERIFY2(text.contains("account4  Drive4  " + dir.filePath("Drive4") + "  identity not read yet\n"),
+                 qPrintable(text));
+        QVERIFY2(!text.contains(kMadeUpRootId), qPrintable(text));
+
+        const auto [jsonCode, json] = accounts({"--json"}, roots);
+        QCOMPARE(jsonCode, 0);
+        QVERIFY2(!json.contains(kMadeUpRootId), qPrintable(json));
+        const QJsonArray listed = QJsonDocument::fromJson(json.toUtf8()).object().value("accounts").toArray();
+        QCOMPARE(listed.size(), 4);
+        const QStringList identities{"stored", "missing", "missing", "missing"};
+        const QStringList errorsShown{QString(), "rclone printed no My Drive root id", QString(), QString()};
+        for (qsizetype i = 0; i < listed.size(); ++i) {
+            const QJsonObject one = listed.at(i).toObject();
+            QCOMPARE(one.value("identity").toString(), identities.at(i));
+            QVERIFY(one.value("identityError").isString());
+            QCOMPARE(one.value("identityError").toString(), errorsShown.at(i));
+        }
+        // Legacy mode reads nothing, so nothing is read yet there.
+        QTemporaryDir legacy;
+        AccountRoots legacyRoots = accountRoots(legacy.path());
+        legacyRoots.home = legacy.path();
+        QVERIFY(writeAccountConfig(legacyRoots.configRoot + "/config.json", legacy.filePath("Drive"),
+                                   legacy.filePath("drive-sync.log")));
+        const auto [legacyCode, legacyText] = accounts({}, legacyRoots);
+        QCOMPARE(legacyCode, 0);
+        QVERIFY2(legacyText.contains("account1  Drive  " + legacy.filePath("Drive") + "  identity not read yet\n"),
+                 qPrintable(legacyText));
+        const QJsonObject legacyOne = QJsonDocument::fromJson(accounts({"--json"}, legacyRoots).second.toUtf8())
+                                          .object()
+                                          .value("accounts")
+                                          .toArray()
+                                          .at(0)
+                                          .toObject();
+        QCOMPARE(legacyOne.value("identity").toString(), QString("missing"));
+        QCOMPARE(legacyOne.value("identityError").toString(), QString());
+    }
+
+    // Step 5.3, Task 7: signing in again on an account in accounts mode
+    // checks the Google account the browser returned against the stored My
+    // Drive root id. The same account: no hold, the record as it was, and
+    // the read's listing is the token's check (no separate lsjson).
+    void signInAgainKeepsTheSameAccount()
+    {
+        QTemporaryDir dir;
+        const SignInAccount a = signInAccount(dir.path());
+        const QByteArray record = readBytes(a.paths.accountRecord);
+        const CommandResult r = signInCommand(a.paths, a.tools, {"--json"});
+        QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+        const QJsonObject answer = signInAnswer(r);
+        QCOMPARE(answer.value("ok").toBool(), true);
+        QVERIFY(!answer.contains("reason"));
+        QVERIFY(!QFile::exists(identityHoldPath(a.paths.appState)));
+        QCOMPARE(readBytes(a.paths.accountRecord), record);
+        QVERIFY(rcloneAsked(dir.path(), {"config", "update", "gdrive", "config_refresh_token", "true"}));
+        QCOMPARE(identityReads(dir.path()), 1);
+        QVERIFY(!rcloneAsked(dir.path(), {"lsjson"}));
+        QCOMPARE(runConditionOf(a.paths), 0);
+        QVERIFY(!r.out.contains(kMadeUpRootId) && !r.err.contains(kMadeUpRootId));
+    }
+
+    // Another Google account: held as otherAccount, its runs skipped, the
+    // stored id kept, the answer naming the reason. A flow that failed after
+    // rclone wrote the other account's token is held the same way: the
+    // token decides, not the flow's exit code. Neither id is ever printed.
+    void signInAgainToAnotherAccountIsHeld()
+    {
+        const QString refusal = "the browser signed in to another Google account than the one this folder syncs "
+                                "with; sign in again with that account";
+        for (const bool flowFailed : {false, true}) {
+            const QString name = flowFailed ? "flow failed" : "flow ended well";
+            QTemporaryDir dir;
+            const SignInAccount a = signInAccount(dir.path());
+            QVERIFY(write(dir.filePath("vv-stderr"), rootIdLine("0AAnotherGoogleAccount1")));
+            if (flowFailed) {
+                QVERIFY(write(dir.filePath("update-exit"), "1\n"));
+                QVERIFY(write(dir.filePath("update-dump-always"), ""));
+            }
+            const QByteArray record = readBytes(a.paths.accountRecord);
+            const CommandResult r = signInCommand(a.paths, a.tools, {"--json"});
+            QCOMPARE(r.code, 1);
+            const QJsonObject answer = signInAnswer(r);
+            QCOMPARE(answer.value("ok").toBool(true), false);
+            QCOMPARE(answer.value("reason").toString(), QString("otherAccount"));
+            QCOMPARE(answer.value("error").toString(), refusal);
+            const QDateTime now = QDateTime::currentDateTimeUtc();
+            const IdentityHold hold = readIdentityHold(a.paths.appState, a.paths.proc, now);
+            QVERIFY2(hold.present && hold.cause == "otherAccount" && !hold.live, qPrintable(name));
+            QVERIFY2(qAbs(hold.since.secsTo(now)) < 60, qPrintable(name));
+            QCOMPARE(runConditionOf(a.paths), 1);
+            QCOMPARE(identityHoldRefusal(a.paths, now),
+                     QString("DriveSync holds this account: the last sign-in returned another Google account; sign in "
+                             "again with the right one"));
+            QCOMPARE(readBytes(a.paths.accountRecord), record);
+            const QString held = QString::fromUtf8(readBytes(identityHoldPath(a.paths.appState)));
+            for (const QString &text : {r.out, r.err, held})
+                QVERIFY2(!text.contains(kMadeUpRootId) && !text.contains("0AAnotherGoogleAccount1"), qPrintable(text));
+
+            // Again with the wrong account, as text: a flow that ended well is
+            // checked even when the token reads the same, so it is still
+            // held, with the same sentence.
+            if (flowFailed)
+                continue;
+            const CommandResult again = signInCommand(a.paths, a.tools, {});
+            QCOMPARE(again.code, 1);
+            QVERIFY2(again.err.contains(refusal), qPrintable(again.err));
+            QCOMPARE(identityReads(dir.path()), 2);
+            QCOMPARE(readIdentityHold(a.paths.appState, a.paths.proc, now).cause, QString("otherAccount"));
+        }
+    }
+
+    // DriveSync cannot tell which Google account the browser returned: held
+    // as unchecked with the read's reason, for a listing that failed, one
+    // that printed no root id, and a config dump after the flow that does
+    // not read (the token may have changed, so it is read, and the read's
+    // own dump fails the same way).
+    void signInAgainUncheckedHolds()
+    {
+        struct Case {
+            QString name;
+            QByteArray vvStderr;
+            QByteArray vvExit;
+            QByteArray updateDump;
+            QString reason;
+        };
+        const QList<Case> cases = {
+            {"listing failed",
+             "2026/11/21 16:05:42 CRITICAL: Failed to create file system for \"gdrive:\": couldn't fetch token\n", "1\n",
+             QByteArray(), "rclone failed: Failed to create file system for \"gdrive:\": couldn't fetch token"},
+            {"no root id", QByteArray(""), "0\n", QByteArray(), "rclone printed no My Drive root id"},
+            {"dump after the flow", rootIdLine(kMadeUpRootId), "0\n", "not json",
+             "rclone config dump did not print a JSON object"},
+        };
+        for (const Case &c : cases) {
+            QTemporaryDir dir;
+            const SignInAccount a = signInAccount(dir.path());
+            QVERIFY(write(dir.filePath("vv-stderr"), c.vvStderr));
+            QVERIFY(write(dir.filePath("vv-exit"), c.vvExit));
+            if (!c.updateDump.isNull())
+                QVERIFY(write(dir.filePath("update-dump"), c.updateDump));
+            const QByteArray record = readBytes(a.paths.accountRecord);
+            const CommandResult r = signInCommand(a.paths, a.tools, {"--json"});
+            QCOMPARE(r.code, 1);
+            const QJsonObject answer = signInAnswer(r);
+            QCOMPARE(answer.value("reason").toString(), QString("unchecked"));
+            QCOMPARE(answer.value("error").toString(),
+                     "DriveSync could not check which Google account the sign-in returned: " + c.reason);
+            const IdentityHold hold = readIdentityHold(a.paths.appState, a.paths.proc, QDateTime::currentDateTimeUtc());
+            QVERIFY2(hold.present && hold.cause == "unchecked" && !hold.live, qPrintable(c.name));
+            QCOMPARE(hold.reason, c.reason);
+            QCOMPARE(runConditionOf(a.paths), 1);
+            QCOMPARE(readBytes(a.paths.accountRecord), record);
+        }
+    }
+
+    // No id stored yet (no record at all, or a record whose field is
+    // empty): the account the browser returned is stored, and nothing is
+    // held.
+    void signInAgainStoresAFirstId()
+    {
+        for (const char *stored : {static_cast<const char *>(nullptr), ""}) {
+            const QString name = stored ? "empty field" : "no record";
+            QTemporaryDir dir;
+            const SignInAccount a = signInAccount(dir.path(), stored);
+            QCOMPARE(QFile::exists(a.paths.accountRecord), stored != nullptr);
+            const CommandResult r = signInCommand(a.paths, a.tools, {"--json"});
+            QVERIFY2(r.code == 0, qPrintable(name + ": " + r.out + r.err));
+            QString error;
+            const auto record = readAccountRecord(a.paths.accountRecord, &error);
+            QVERIFY2(record, qPrintable(error));
+            QCOMPARE(record->driveRootId, QString(kMadeUpRootId));
+            QCOMPARE(record->remote, QString("gdrive"));
+            QCOMPARE(record->rcloneConfig, a.rcloneConf);
+            // A stored record keeps what it says; a new one classifies
+            // gdrive: with the shipped id as no remote DriveSync made
+            // (review fix 1).
+            QCOMPARE(record->client, QString(stored ? "shipped" : "other"));
+            QVERIFY(!QFile::exists(identityHoldPath(a.paths.appState)));
+            QCOMPARE(runConditionOf(a.paths), 0);
+            QVERIFY(!r.out.contains(kMadeUpRootId) && !r.err.contains(kMadeUpRootId));
+        }
+    }
+
+    // A sign-in that changed nothing (Google refused, the browser closed)
+    // leaves no hold on an account that had none and reads nothing; the
+    // pending hold existed while the browser was open, with nothing before
+    // it. rclone's error reaches the answer without the section's own
+    // client or tokens (a taken-over remote's client is not the shipped one).
+    void cancelledSignInLiftsTheHold()
+    {
+        QTemporaryDir dir;
+        const SignInAccount a = signInAccount(dir.path());
+        QJsonObject takenOver = shippedSection();
+        takenOver.insert("client_id", "taken-over-client.apps.googleusercontent.com");
+        takenOver.insert("client_secret", "taken-over-secret");
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", takenOver}}));
+        QVERIFY(write(dir.filePath("update-exit"), "1\n"));
+        QVERIFY(write(dir.filePath("update-stderr"),
+                      "2026/11/21 16:05:42 CRITICAL: refused for taken-over-client.apps.googleusercontent.com "
+                      "taken-over-secret 1//made-up-refresh-token fake-secret\n"));
+        const CommandResult r = signInCommand(a.paths, a.tools, {"--json"});
+        QCOMPARE(r.code, 1);
+        const QJsonObject answer = signInAnswer(r);
+        QVERIFY2(answer.value("error").toString().startsWith("the Google sign-in did not finish: "), qPrintable(r.out));
+        QVERIFY2(answer.value("error").toString().contains("refused for"), qPrintable(r.out));
+        for (const QString &secret : {QString("taken-over-client"), QString("taken-over-secret"),
+                                      QString("made-up-refresh-token"), QString("fake-secret")})
+            QVERIFY2(!r.out.contains(secret) && !r.err.contains(secret), qPrintable(r.out + r.err));
+        QVERIFY(!answer.contains("reason"));
+        QVERIFY(!QFile::exists(identityHoldPath(a.paths.appState)));
+        QCOMPARE(identityReads(dir.path()), 0);
+        QCOMPARE(runConditionOf(a.paths), 0);
+        const QJsonObject during = QJsonDocument::fromJson(readBytes(dir.filePath("hold-during-flow"))).object();
+        QCOMPARE(during.value("cause").toString(), QString("pending"));
+        QVERIFY(!during.contains("previous"));
+    }
+
+    // The window's Cancel (SIGTERM) during the browser flow: rclone alone
+    // stops, the token is as it was, and the hold goes.
+    void stoppedSignInLiftsTheHold()
+    {
+        QTemporaryDir dir;
+        SignInAccount a = signInAccount(dir.path());
+        QVERIFY(write(dir.filePath("update-hangs"), ""));
+        a.tools.timeoutMs = 20000;
+        QElapsedTimer clock;
+        clock.start();
+        const CommandResult r = signInStoppedInTheFlow(a.paths, a.tools, dir.path());
+        QCOMPARE(r.code, 1);
+        QVERIFY2(clock.elapsed() < 4000, qPrintable(QString::number(clock.elapsed())));
+        QCOMPARE(signInAnswer(r).value("error").toString(), QString("the sign-in was stopped before it finished"));
+        QVERIFY(QFile::exists(dir.filePath("hold-during-flow")));
+        QVERIFY(!QFile::exists(identityHoldPath(a.paths.appState)));
+        QCOMPARE(identityReads(dir.path()), 0);
+        QCOMPARE(runConditionOf(a.paths), 0);
+    }
+
+    // An account already held keeps its hold, byte for byte, through a
+    // sign-in that changed nothing: cancelled in the browser, failed at the
+    // browser's timeout, or stopped by the window. Its runs stay skipped,
+    // and the pending hold named the hold it replaced. A hold file that does
+    // not read comes back as it was too.
+    void cancelledSignInKeepsAnEarlierHold()
+    {
+        const QDateTime since = QDateTime::currentDateTimeUtc().addSecs(-3600);
+        const QString reason = "rclone did not answer within 40 s";
+        for (const QString &earlier : {QString("otherAccount"), QString("unchecked"), QString("broken")}) {
+            for (const QString &way : {QString("cancelled"), QString("failed"), QString("stopped")}) {
+                const QString name = earlier + ", " + way;
+                QTemporaryDir dir;
+                SignInAccount a = signInAccount(dir.path());
+                QString error;
+                if (earlier == "broken")
+                    QVERIFY(QDir().mkpath(a.paths.appState) && write(identityHoldPath(a.paths.appState), "{broken"));
+                else
+                    QVERIFY2(writeIdentityHold(a.paths.appState,
+                                               identityHold(earlier, since, earlier == "unchecked" ? reason : QString()),
+                                               &error),
+                             qPrintable(error));
+                const QByteArray before = readBytes(identityHoldPath(a.paths.appState));
+                const IdentityHold read = readIdentityHold(a.paths.appState, a.paths.proc, QDateTime::currentDateTimeUtc());
+                CommandResult r;
+                if (way == "cancelled") {
+                    QVERIFY(write(dir.filePath("update-exit"), "1\n"));
+                    r = signInCommand(a.paths, a.tools, {"--json"});
+                } else if (way == "failed") {
+                    QVERIFY(write(dir.filePath("update-hangs"), ""));
+                    a.tools.timeoutMs = 300;
+                    r = signInCommand(a.paths, a.tools, {"--json"});
+                    QVERIFY2(signInAnswer(r).value("error").toString().startsWith("the browser sign-in did not finish within"),
+                             qPrintable(name + ": " + r.out));
+                } else {
+                    QVERIFY(write(dir.filePath("update-hangs"), ""));
+                    a.tools.timeoutMs = 20000;
+                    r = signInStoppedInTheFlow(a.paths, a.tools, dir.path());
+                    QCOMPARE(signInAnswer(r).value("error").toString(), QString("the sign-in was stopped before it finished"));
+                }
+                QCOMPARE(r.code, 1);
+                QVERIFY2(readBytes(identityHoldPath(a.paths.appState)) == before, qPrintable(name));
+                QVERIFY2(runConditionOf(a.paths) == 1, qPrintable(name));
+                QVERIFY2(identityReads(dir.path()) == 0, qPrintable(name));
+                const QJsonObject during = QJsonDocument::fromJson(readBytes(dir.filePath("hold-during-flow"))).object();
+                QVERIFY2(during.value("cause").toString() == "pending", qPrintable(name));
+                const QJsonObject previous = during.value("previous").toObject();
+                QVERIFY2(previous.value("cause").toString() == read.cause, qPrintable(name));
+                QVERIFY2(previous.value("reason").toString() == read.reason, qPrintable(name));
+            }
+        }
+    }
+
+    // A run that starts between the first look at the units and the
+    // pending hold is caught by the second look, and one going on from the
+    // start by the first: the earlier hold stays byte for byte, the answer
+    // says busy, and rclone's browser flow never starts.
+    void busySignInKeepsAnEarlierHold()
+    {
+        const QStringList ways{"service from the start", "service after the first look", "fix unit"};
+        for (const QString &way : ways) {
+            QTemporaryDir dir;
+            SignInAccount a = signInAccount(dir.path());
+            a.paths.systemctl = fixSystemctl(dir.path(), a.paths.appState);
+            if (way == ways.at(0))
+                QVERIFY(write(dir.filePath("service-active"), "activating\nactivating\n"));
+            else if (way == ways.at(1))
+                QVERIFY(write(dir.filePath("service-active"), "inactive\nactivating\n"));
+            else
+                QVERIFY(write(dir.filePath("fix-active"), "deactivating\n"));
+            QString error;
+            QVERIFY2(writeIdentityHold(a.paths.appState, identityHold("otherAccount", QDateTime::currentDateTimeUtc()),
+                                       &error),
+                     qPrintable(error));
+            const QByteArray before = readBytes(identityHoldPath(a.paths.appState));
+            const CommandResult r = signInCommand(a.paths, a.tools, {"--json"});
+            QCOMPARE(r.code, 1);
+            const QJsonObject answer = signInAnswer(r);
+            QCOMPARE(answer.value("reason").toString(), QString("busy"));
+            QCOMPARE(answer.value("error").toString(), QString("a run of this account is under way; sign in when it ends"));
+            QVERIFY2(readBytes(identityHoldPath(a.paths.appState)) == before, qPrintable(way));
+            QVERIFY2(!rcloneAsked(dir.path(), {"config", "update"}), qPrintable(way));
+            QVERIFY2(identityReads(dir.path()) == 0, qPrintable(way));
+            QVERIFY2(runConditionOf(a.paths) == 1, qPrintable(way));
+        }
+    }
+
+    // A run of the account (its service activating, or notify still at
+    // work in deactivating), or its fix unit at work: refused with no hold
+    // left behind. Busy from the start, rclone is never started at all; a
+    // systemd that cannot be asked refuses the same way, with its error.
+    void signInRefusedWhileARunGoes()
+    {
+        const QStringList ways{"activating", "deactivating", "fix unit", "after the first look", "systemctl fails"};
+        for (const QString &way : ways) {
+            QTemporaryDir dir;
+            SignInAccount a = signInAccount(dir.path());
+            a.paths.systemctl = fixSystemctl(dir.path(), a.paths.appState);
+            if (way == "activating" || way == "deactivating")
+                QVERIFY(write(dir.filePath("service-active"), (way + "\n" + way + "\n").toUtf8()));
+            else if (way == "fix unit")
+                QVERIFY(write(dir.filePath("fix-active"), "active\n"));
+            else if (way == "after the first look")
+                QVERIFY(write(dir.filePath("service-active"), "inactive\nactivating\n"));
+            else
+                a.paths.systemctl = recordingSystemctl(dir.path(), 1);
+            const CommandResult r = signInCommand(a.paths, a.tools, {"--json"});
+            QCOMPARE(r.code, 1);
+            const QJsonObject answer = signInAnswer(r);
+            if (way == "systemctl fails") {
+                QCOMPARE(answer.value("error").toString(),
+                         QString("cannot tell whether a run of this account is under way: denied"));
+                QVERIFY(!answer.contains("reason"));
+            } else {
+                QCOMPARE(answer.value("error").toString(), QString("a run of this account is under way; sign in when it ends"));
+                QCOMPARE(answer.value("reason").toString(), QString("busy"));
+            }
+            QVERIFY2(!QFile::exists(identityHoldPath(a.paths.appState)), qPrintable(way));
+            if (way == "after the first look") {
+                QVERIFY(!rcloneAsked(dir.path(), {"config", "update"}));
+                QCOMPARE(identityReads(dir.path()), 0);
+            } else {
+                QVERIFY2(rcloneCalls(dir.path()).isEmpty(), qPrintable(way));
+            }
+        }
+    }
+
+    // One identity operation at a time: a second sign-in while the first
+    // waits for the browser (holding identity.lock) waits for the lock, then
+    // refuses, and leaves the first one's pending hold alone. The wait is a
+    // minute by default.
+    void secondSignInWaitsThenRefuses()
+    {
+        QCOMPARE(SignInTools().identityLockWaitMs, 60 * 1000);
+        QTemporaryDir dir;
+        SignInAccount a = signInAccount(dir.path());
+        a.tools.identityLockWaitMs = 400;
+        QVERIFY(fakeSignInProcess(a.paths.proc, 4242));
+        QString error;
+        QVERIFY2(writeIdentityHold(a.paths.appState,
+                                   identityHold("pending", QDateTime::currentDateTimeUtc().addSecs(-30), QString(), 4242),
+                                   &error),
+                 qPrintable(error));
+        const QByteArray first = readBytes(identityHoldPath(a.paths.appState));
+        const IdentityLock firstLock(a.paths.appState);
+        QVERIFY(firstLock.held());
+        QElapsedTimer clock;
+        clock.start();
+        const CommandResult r = signInCommand(a.paths, a.tools, {"--json"});
+        QVERIFY2(clock.elapsed() >= 400, qPrintable(QString::number(clock.elapsed())));
+        QCOMPARE(r.code, 1);
+        QCOMPARE(signInAnswer(r).value("error").toString(),
+                 QString("DriveSync is checking this account; try again in a minute"));
+        QCOMPARE(readBytes(identityHoldPath(a.paths.appState)), first);
+        QVERIFY(!rcloneAsked(dir.path(), {"config", "update"}));
+        QCOMPARE(identityReads(dir.path()), 0);
+    }
+
+    // The pending hold exists before any rclone call that reaches the
+    // token: the token's dump, the browser flow, the dump after it and the
+    // read all see it with this command's pid; only the checks before it
+    // (the section's dump, the record's dump) see none.
+    void holdIsWrittenBeforeRclone()
+    {
+        QTemporaryDir dir;
+        const SignInAccount a = signInAccount(dir.path(), nullptr);
+        const CommandResult r = signInCommand(a.paths, a.tools, {"--json"});
+        QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+        const QList<QPair<QString, QByteArray>> seen = holdsSeen(dir.path());
+        QCOMPARE(seen.size(), 7);
+        QCOMPARE(seen.at(0), qMakePair(QString("config dump"), QByteArray("none")));
+        QCOMPARE(seen.at(1), qMakePair(QString("config dump"), QByteArray("none")));
+        QStringList after;
+        for (qsizetype i = 2; i < seen.size(); ++i) {
+            const QJsonObject hold = QJsonDocument::fromJson(seen.at(i).second).object();
+            QVERIFY2(hold.value("cause").toString() == "pending", qPrintable(seen.at(i).first));
+            QCOMPARE(hold.value("pid").toInteger(), qint64(QCoreApplication::applicationPid()));
+            after << seen.at(i).first;
+        }
+        QCOMPARE(after, (QStringList{"config dump", "config update", "config dump", "config dump", "-vv lsjson"}));
+        QVERIFY(!QFile::exists(identityHoldPath(a.paths.appState)));
+    }
+
+    // A sign-in killed before it resolved (SIGKILL: no handler runs) leaves
+    // its pending hold as it was during the flow. With that pid gone it
+    // reads as unchecked and holds every run; the next sign-in that changes
+    // nothing keeps it, and only one that checks the account lifts it.
+    void killedSignInLeavesAnUncheckedHold()
+    {
+        QTemporaryDir dir;
+        const SignInAccount a = signInAccount(dir.path());
+        QVERIFY(write(dir.filePath("update-exit"), "1\n"));
+        QCOMPARE(signInCommand(a.paths, a.tools, {"--json"}).code, 1);
+        // What the kill leaves: the hold the flow saw.
+        const QByteArray left = readBytes(dir.filePath("hold-during-flow"));
+        QCOMPARE(QJsonDocument::fromJson(left).object().value("cause").toString(), QString("pending"));
+        QVERIFY(write(identityHoldPath(a.paths.appState), left));
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const IdentityHold hold = readIdentityHold(a.paths.appState, a.paths.proc, now);
+        QVERIFY(hold.present && !hold.live);
+        QCOMPARE(hold.cause, QString("unchecked"));
+        QCOMPARE(hold.reason, QString(kSignInStoppedReason));
+        QCOMPARE(runConditionOf(a.paths), 1);
+        QCOMPARE(identityHoldRefusal(a.paths, now),
+                 "DriveSync holds this account: it could not check which Google account the sign-in returned: "
+                     + QString(kSignInStoppedReason));
+        // While it ran, the same file read as a live sign-in.
+        const int pid = int(QCoreApplication::applicationPid());
+        QVERIFY(fakeSignInProcess(a.paths.proc, pid));
+        QVERIFY(readIdentityHold(a.paths.appState, a.paths.proc, now).live);
+        QVERIFY(QDir(QString("%1/%2").arg(a.paths.proc).arg(pid)).removeRecursively());
+
+        // Another sign-in that changes nothing keeps it, byte for byte.
+        QCOMPARE(signInCommand(a.paths, a.tools, {"--json"}).code, 1);
+        QCOMPARE(readBytes(identityHoldPath(a.paths.appState)), left);
+        const QJsonObject previous =
+            QJsonDocument::fromJson(readBytes(dir.filePath("hold-during-flow"))).object().value("previous").toObject();
+        QCOMPARE(previous.value("cause").toString(), QString("unchecked"));
+        QCOMPARE(previous.value("reason").toString(), QString(kSignInStoppedReason));
+        // One that checks the account lifts it.
+        QVERIFY(QFile::remove(dir.filePath("update-exit")));
+        const CommandResult checked = signInCommand(a.paths, a.tools, {"--json"});
+        QVERIFY2(checked.code == 0, qPrintable(checked.out + checked.err));
+        QVERIFY(!QFile::exists(identityHoldPath(a.paths.appState)));
+        QCOMPARE(runConditionOf(a.paths), 0);
+    }
+
+    // Every rclone call of a sign-in again names the account's rclone.conf
+    // (and nothing else of the config's flags, and no client), so a remote
+    // of the same name in rclone's shared file is never read or written:
+    // here its section would be refused (root_folder_id), and the sandbox's
+    // shared file keeps its bytes.
+    void signInAgainUsesTheAccountsConfigEverywhere()
+    {
+        const QString shared = QString::fromLocal8Bit(qgetenv("RCLONE_CONFIG"));
+        const QByteArray sharedBefore = readBytes(shared);
+        const auto restore = qScopeGuard([&] { write(shared, sharedBefore); });
+        QVERIFY(write(shared, "[gdrive]\ntype = drive\nroot_folder_id = 0ASharedFileRoot\n"));
+        const QByteArray sharedBytes = readBytes(shared);
+        QTemporaryDir dir;
+        const SignInAccount a = signInAccount(dir.path(), nullptr);
+        QJsonObject sharedSection = shippedSection();
+        sharedSection.insert("root_folder_id", "0ASharedFileRoot");
+        QVERIFY(write(dir.filePath("dump-shared"),
+                      QJsonDocument(QJsonObject{{"gdrive", sharedSection}}).toJson(QJsonDocument::Compact)));
+        const CommandResult r = signInCommand(a.paths, a.tools, {"--json"});
+        QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+        const QList<QStringList> calls = rcloneCalls(dir.path());
+        QCOMPARE(calls.size(), 7);
+        for (const QStringList &call : calls) {
+            const QString text = call.join(' ');
+            QVERIFY2(call.count("--config") == 1 && call.value(call.indexOf("--config") + 1) == a.rcloneConf,
+                     qPrintable(text));
+            QVERIFY2(!call.contains("--resilient"), qPrintable(text));
+            QVERIFY2(!text.contains(fakeClient().id) && !text.contains(fakeClient().secret), qPrintable(text));
+        }
+        QVERIFY(rcloneAsked(dir.path(), {"config", "update", "gdrive", "config_refresh_token", "true"}));
+        QCOMPARE(readBytes(shared), sharedBytes);
+        QString error;
+        QCOMPARE(readAccountRecord(a.paths.accountRecord, &error)->driveRootId, QString(kMadeUpRootId));
+    }
+
+    // Legacy mode keeps 5.2's sign-in again: the refresh and its listing,
+    // and no record, hold, lock file, try file, identity read or accounts/
+    // folder that would flip the resolver.
+    void legacySignInAgainHasNoIdentityCheck()
+    {
+        QTemporaryDir dir;
+        const AccountRoots roots = accountRoots(dir.path());
+        QVERIFY(writeAccountConfig(roots.configRoot + "/config.json", dir.filePath("Drive"), dir.filePath("drive-sync.log")));
+        const AccountSet set = resolveAccounts(roots);
+        QCOMPARE(set.accounts.size(), 1);
+        const BackendPaths paths = set.accounts.first();
+        QVERIFY(!paths.accountsMode);
+        QVERIFY(paths.accountRecord.isEmpty());
+        QVERIFY(write(dir.filePath("hold-path"), identityHoldPath(paths.appState).toUtf8()));
+        const CommandResult r = signInCommand(paths, signInTools(dir.path()), {"--json"});
+        QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+        const QList<QStringList> calls = rcloneCalls(dir.path());
+        QCOMPARE(calls.size(), 2);
+        QCOMPARE(calls.first(), refreshTokenArguments("gdrive", pageArgument(calls.first())));
+        QCOMPARE(calls.last().mid(0, 2), (QStringList{"lsjson", "gdrive:"}));
+        for (const auto &seen : holdsSeen(dir.path()))
+            QCOMPARE(seen.second, QByteArray("none"));
+        QVERIFY(!QDir(roots.configRoot + "/accounts").exists());
+        QVERIFY(!resolveAccounts(roots).accounts.first().accountsMode);
+        QDirIterator files(dir.path(), {"account.json", "identity-hold.json", "identity.lock", "identity-read.json"},
+                           QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+        const QString found = files.hasNext() ? files.next() : QString();
+        QVERIFY2(found.isEmpty(), qPrintable(found));
+    }
+
+    // A remote with no identity (root_folder_id, a non-empty team_drive,
+    // another type, a remote rclone does not have) is refused with its
+    // reason before anything is held, written or locked, and an earlier
+    // hold stays as it was. A record that names another remote than the
+    // config is refused before anything is held too.
+    void unsupportedSectionIsRefusedBeforeAnyHold()
+    {
+        QJsonObject rooted = shippedSection();
+        rooted.insert("root_folder_id", "0ASomeFolder");
+        QJsonObject sharedDrive = shippedSection();
+        sharedDrive.insert("team_drive", "0ASharedDrive");
+        const QList<QPair<QJsonObject, QString>> cases = {
+            {QJsonObject{{"gdrive", rooted}},
+             "the remote gdrive sets root_folder_id, so DriveSync cannot tell which Google account it syncs with"},
+            {QJsonObject{{"gdrive", sharedDrive}},
+             "the remote gdrive is a shared drive (team_drive), so DriveSync cannot tell which Google account it syncs "
+             "with"},
+            {QJsonObject{{"gdrive", QJsonObject{{"type", "s3"}}}}, "the remote gdrive is not Google Drive"},
+            {QJsonObject{{"other", shippedSection()}}, "rclone has no remote called gdrive"},
+        };
+        for (const auto &[sections, reason] : cases) {
+            for (const bool earlier : {false, true}) {
+                QTemporaryDir dir;
+                const SignInAccount a = signInAccount(dir.path(), nullptr);
+                QVERIFY(writeDump(dir.path(), sections));
+                QString error;
+                if (earlier)
+                    QVERIFY(writeIdentityHold(a.paths.appState,
+                                              identityHold("otherAccount", QDateTime::currentDateTimeUtc()), &error));
+                const QByteArray before = readBytes(identityHoldPath(a.paths.appState));
+                const CommandResult r = signInCommand(a.paths, a.tools, {"--json"});
+                QCOMPARE(r.code, 1);
+                QCOMPARE(signInAnswer(r).value("error").toString(), reason);
+                QCOMPARE(QFile::exists(identityHoldPath(a.paths.appState)), earlier);
+                QCOMPARE(readBytes(identityHoldPath(a.paths.appState)), before);
+                QVERIFY2(!QFile::exists(a.paths.appState + "/identity.lock"), qPrintable(reason));
+                QVERIFY2(!QFile::exists(a.paths.accountRecord), qPrintable(reason));
+                const QList<QStringList> calls = rcloneCalls(dir.path());
+                QCOMPARE(calls.size(), 1);
+                QCOMPARE(calls.first(), (QStringList{"config", "dump", "--config", a.rcloneConf}));
+            }
+        }
+
+        QTemporaryDir dir;
+        const SignInAccount a = signInAccount(dir.path());
+        QString error;
+        auto record = readAccountRecord(a.paths.accountRecord, &error);
+        QVERIFY2(record, qPrintable(error));
+        record->remote = "elsewhere";
+        QVERIFY(writeAccountRecord(a.paths.accountRecord, *record, &error));
+        const CommandResult r = signInCommand(a.paths, a.tools, {"--json"});
+        QCOMPARE(r.code, 1);
+        QCOMPARE(signInAnswer(r).value("error").toString(),
+                 QString("the account record names another remote than the account's config"));
+        QVERIFY(!QFile::exists(identityHoldPath(a.paths.appState)));
+        QVERIFY(!rcloneAsked(dir.path(), {"config", "update"}));
+        QCOMPARE(identityReads(dir.path()), 0);
+    }
+
+    // A sign-in that finds identity.lock held (a retry, the first read
+    // after a run) waits for it, then goes on as usual.
+    void signInAgainWaitsForTheIdentityLock()
+    {
+        QTemporaryDir dir;
+        SignInAccount a = signInAccount(dir.path());
+        a.tools.identityLockWaitMs = 5000;
+        auto other = std::make_unique<IdentityLock>(a.paths.appState);
+        QVERIFY(other->held());
+        std::thread release([&other] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            other.reset();
+        });
+        QElapsedTimer clock;
+        clock.start();
+        const CommandResult r = signInCommand(a.paths, a.tools, {"--json"});
+        const qint64 waited = clock.elapsed();
+        release.join();
+        QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+        QVERIFY2(waited >= 450, qPrintable(QString::number(waited)));
+        QVERIFY(!QFile::exists(identityHoldPath(a.paths.appState)));
+        QCOMPARE(identityReads(dir.path()), 1);
+    }
+
+    // Step 5.3, Task 8: a retry whose read names the stored root id lifts
+    // the hold: an unchecked one, one a stopped sign-in left (a dead pending
+    // hold) and a hold file that does not read. The record keeps its bytes,
+    // the read lists through the account's own rclone.conf alone, the lock
+    // is free again and the account's runs go on.
+    void identityRetryLiftsAMatchingHold()
+    {
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        for (const QString &way : {QString("unchecked"), QString("dead pending"), QString("unreadable")}) {
+            QTemporaryDir dir;
+            const HeldAccount a = heldAccount(
+                dir.path(), way == "unchecked"      ? identityHold("unchecked", now.addSecs(-60), "rclone did not answer within 40 s")
+                            : way == "dead pending" ? identityHold("pending", now.addSecs(-60), QString(), 4343)
+                                                    : IdentityHold());
+            if (way == "unreadable")
+                QVERIFY(QDir().mkpath(a.paths.appState) && write(identityHoldPath(a.paths.appState), "not json"));
+            QVERIFY2(readIdentityHold(a.paths.appState, a.paths.proc, now).present, qPrintable(way));
+            QCOMPARE(runConditionOf(a.paths), 1);
+            const QByteArray record = readBytes(a.paths.accountRecord);
+            const IdentityOutcome outcome = retryIdentity(a.paths, a.record, a.identity, now);
+            QVERIFY2(outcome.result == "matched", qPrintable(way + ": " + outcome.result + " " + outcome.reason));
+            QVERIFY(outcome.reason.isEmpty());
+            QVERIFY2(!QFile::exists(identityHoldPath(a.paths.appState)), qPrintable(way));
+            QCOMPARE(readBytes(a.paths.accountRecord), record);
+            const QStringList config{"--config", a.rcloneConf};
+            QCOMPARE(rcloneCalls(dir.path()),
+                     (QList<QStringList>{QStringList{"config", "dump"} + config,
+                                         QStringList{"-vv", "lsjson", "gdrive:", "--max-depth", "1", "--dirs-only",
+                                                     "--low-level-retries", "1"}
+                                             + config}));
+            QVERIFY(IdentityLock(a.paths.appState).held());
+            QCOMPARE(runConditionOf(a.paths), 0);
+        }
+    }
+
+    // A read that names another Google account keeps an otherAccount hold
+    // byte for byte, and so does a read with no answer (rclone failed, or
+    // the section can no longer have an identity), which tells nothing new:
+    // the token is still the other account's for all it can say. An
+    // unchecked hold whose read names another account becomes otherAccount,
+    // held since it was.
+    void identityRetryKeepsOtherAccount()
+    {
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const QDateTime since = wholeSeconds(now.addSecs(-7200));
+        const QByteArray other = "0AAnotherGoogleAccount1";
+        for (const QString &way : {QString("same other id"), QString("failed read"), QString("unsupported section")}) {
+            QTemporaryDir dir;
+            const HeldAccount a = heldAccount(dir.path(), identityHold("otherAccount", since));
+            QString reason;
+            if (way == "same other id") {
+                QVERIFY(write(dir.filePath("vv-stderr"), rootIdLine(other)));
+            } else if (way == "failed read") {
+                QVERIFY(write(dir.filePath("vv-stderr"),
+                              "2026/11/21 16:05:38 CRITICAL: Failed to create file system for \"gdrive:\": offline\n"));
+                QVERIFY(write(dir.filePath("vv-exit"), "1\n"));
+                reason = "rclone failed: Failed to create file system for \"gdrive:\": offline";
+            } else {
+                QJsonObject section = shippedSection();
+                section.insert("root_folder_id", "0AFolderSetByHand123");
+                QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", section}}));
+                reason = "the remote gdrive sets root_folder_id, so DriveSync cannot tell which Google account it syncs "
+                         "with";
+            }
+            const QByteArray before = readBytes(identityHoldPath(a.paths.appState));
+            const QByteArray record = readBytes(a.paths.accountRecord);
+            const IdentityOutcome outcome = retryIdentity(a.paths, a.record, a.identity, now);
+            QVERIFY2(outcome.result == "otherAccount", qPrintable(way + ": " + outcome.result));
+            QCOMPARE(outcome.reason, reason);
+            QVERIFY2(readBytes(identityHoldPath(a.paths.appState)) == before, qPrintable(way));
+            QCOMPARE(readBytes(a.paths.accountRecord), record);
+            QCOMPARE(runConditionOf(a.paths), 1);
+        }
+
+        QTemporaryDir dir;
+        const HeldAccount a = heldAccount(dir.path(), identityHold("unchecked", since, "rclone did not answer within 40 s"));
+        QVERIFY(write(dir.filePath("vv-stderr"), rootIdLine(other)));
+        const IdentityOutcome outcome = retryIdentity(a.paths, a.record, a.identity, now);
+        QCOMPARE(outcome.result, QString("otherAccount"));
+        QVERIFY(outcome.reason.isEmpty());
+        const IdentityHold held = readIdentityHold(a.paths.appState, a.paths.proc, now);
+        QCOMPARE(held.cause, QString("otherAccount"));
+        QCOMPARE(held.since, since);
+        QVERIFY(!readBytes(identityHoldPath(a.paths.appState)).contains(other));
+        QVERIFY(!readBytes(a.paths.accountRecord).contains(other));
+        QCOMPARE(runConditionOf(a.paths), 1);
+    }
+
+    // A read with no answer holds any hold but otherAccount as unchecked,
+    // with the read's reason and the since it had (a hold file that does
+    // not read has none, so it gets now); the same failure again leaves the
+    // file byte for byte. A record with no id yet stores the one read and
+    // lifts the hold, as a sign-in again does, and so does an account with
+    // no record yet, which gets one first.
+    void identityRetryHoldsUncheckedWhenItCannotTell()
+    {
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const QDateTime since = wholeSeconds(now.addSecs(-7200));
+        const QString failure = "rclone failed: Failed to create file system for \"gdrive:\": offline";
+        for (const QString &way : {QString("unchecked"), QString("dead pending"), QString("unreadable")}) {
+            QTemporaryDir dir;
+            const HeldAccount a = heldAccount(
+                dir.path(), way == "unchecked"      ? identityHold("unchecked", since, "rclone did not answer within 40 s")
+                            : way == "dead pending" ? identityHold("pending", since, QString(), 4343)
+                                                    : IdentityHold());
+            if (way == "unreadable")
+                QVERIFY(QDir().mkpath(a.paths.appState) && write(identityHoldPath(a.paths.appState), "not json"));
+            QVERIFY(write(dir.filePath("vv-stderr"),
+                          "2026/11/21 16:05:38 CRITICAL: Failed to create file system for \"gdrive:\": offline\n"));
+            QVERIFY(write(dir.filePath("vv-exit"), "1\n"));
+            const QByteArray record = readBytes(a.paths.accountRecord);
+            const IdentityOutcome outcome = retryIdentity(a.paths, a.record, a.identity, now);
+            QVERIFY2(outcome.result == "unchecked", qPrintable(way + ": " + outcome.result));
+            QCOMPARE(outcome.reason, failure);
+            const IdentityHold held = readIdentityHold(a.paths.appState, a.paths.proc, now);
+            QCOMPARE(held.cause, QString("unchecked"));
+            QCOMPARE(held.reason, failure);
+            QCOMPARE(held.since.toSecsSinceEpoch(), way == "unreadable" ? now.toSecsSinceEpoch() : since.toSecsSinceEpoch());
+            QCOMPARE(readBytes(a.paths.accountRecord), record);
+            QCOMPARE(runConditionOf(a.paths), 1);
+            const QByteArray settled = readBytes(identityHoldPath(a.paths.appState));
+            QCOMPARE(retryIdentity(a.paths, a.record, a.identity, now.addSecs(3600)).result, QString("unchecked"));
+            QCOMPARE(readBytes(identityHoldPath(a.paths.appState)), settled);
+        }
+
+        for (const char *stored : {"", static_cast<const char *>(nullptr)}) {
+            QTemporaryDir dir;
+            const HeldAccount a =
+                heldAccount(dir.path(), identityHold("unchecked", since, "rclone did not answer within 40 s"), stored);
+            const IdentityOutcome outcome = retryIdentity(a.paths, a.record, a.identity, now);
+            QCOMPARE(outcome.result, QString("stored"));
+            QVERIFY(outcome.reason.isEmpty());
+            QString error;
+            const auto record = readAccountRecord(a.paths.accountRecord, &error);
+            QVERIFY2(record, qPrintable(error));
+            QCOMPARE(record->driveRootId, QString(kMadeUpRootId));
+            QCOMPARE(record->remote, QString("gdrive"));
+            QVERIFY(!QFile::exists(identityHoldPath(a.paths.appState)));
+            QCOMPARE(identityReads(dir.path()), 1);
+            QCOMPARE(runConditionOf(a.paths), 0);
+        }
+    }
+
+    // The user put the right token back by hand: the read names the stored
+    // id again, and the otherAccount hold goes.
+    void identityRetryTurnsAnOtherAccountBack()
+    {
+        QTemporaryDir dir;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const HeldAccount a = heldAccount(dir.path(), identityHold("otherAccount", now.addSecs(-3600)));
+        QCOMPARE(runConditionOf(a.paths), 1);
+        const IdentityOutcome outcome = retryIdentity(a.paths, a.record, a.identity, now);
+        QCOMPARE(outcome.result, QString("matched"));
+        QVERIFY(!QFile::exists(identityHoldPath(a.paths.appState)));
+        QCOMPARE(identityReads(dir.path()), 1);
+        QCOMPARE(runConditionOf(a.paths), 0);
+    }
+
+    // A sign-in still under way checks the account itself: the retry skips
+    // before it takes the lock or calls rclone.
+    void identityRetrySkipsALiveSignIn()
+    {
+        QTemporaryDir dir;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const HeldAccount a = heldAccount(dir.path(), identityHold("pending", now.addSecs(-60), QString(), 4242));
+        QVERIFY(fakeSignInProcess(a.paths.proc, 4242));
+        QVERIFY(readIdentityHold(a.paths.appState, a.paths.proc, now).live);
+        const QByteArray before = readBytes(identityHoldPath(a.paths.appState));
+        const IdentityOutcome outcome = retryIdentity(a.paths, a.record, a.identity, now);
+        QCOMPARE(outcome.result, QString("skipped"));
+        QCOMPARE(outcome.reason, QString("a sign-in of this account is under way"));
+        QCOMPARE(readBytes(identityHoldPath(a.paths.appState)), before);
+        QVERIFY(rcloneCalls(dir.path()).isEmpty());
+        QVERIFY(!QFile::exists(a.paths.appState + "/identity.lock"));
+    }
+
+    // A run of the account (its service starting, or notify still at work
+    // in deactivating) or its fix unit at work may be using the token, and a
+    // systemd that cannot be asked cannot say it is not: the retry skips
+    // with rclone never called and the hold as it was.
+    void identityRetrySkipsWhenBusy()
+    {
+        for (const QString &way : {QString("activating"), QString("deactivating"), QString("fix unit"), QString("systemctl fails")}) {
+            QTemporaryDir dir;
+            const QDateTime now = QDateTime::currentDateTimeUtc();
+            HeldAccount a = heldAccount(dir.path(), identityHold("otherAccount", now.addSecs(-60)));
+            a.paths.systemctl = fixSystemctl(dir.path(), a.paths.appState);
+            if (way == "activating" || way == "deactivating")
+                QVERIFY(write(dir.filePath("service-active"), (way + "\n").toUtf8()));
+            else if (way == "fix unit")
+                QVERIFY(write(dir.filePath("fix-active"), "active\n"));
+            else
+                a.paths.systemctl = recordingSystemctl(dir.path(), 1);
+            const QByteArray before = readBytes(identityHoldPath(a.paths.appState));
+            const IdentityOutcome outcome = retryIdentity(a.paths, a.record, a.identity, now);
+            QVERIFY2(outcome.result == "skipped", qPrintable(way + ": " + outcome.result));
+            QCOMPARE(outcome.reason, QString(way == "systemctl fails"
+                                                 ? "cannot tell whether a run of this account is under way: denied"
+                                                 : "a run of this account is under way"));
+            QCOMPARE(readBytes(identityHoldPath(a.paths.appState)), before);
+            QVERIFY2(rcloneCalls(dir.path()).isEmpty(), qPrintable(way));
+            QVERIFY(IdentityLock(a.paths.appState).held());
+        }
+    }
+
+    // One identity operation at a time: with identity.lock held (a sign-in,
+    // another retry, the first read after a run) the retry skips at once,
+    // never waiting, and checks the account once the lock is free.
+    void identityRetrySkipsWhenLocked()
+    {
+        QTemporaryDir dir;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const HeldAccount a =
+            heldAccount(dir.path(), identityHold("unchecked", now.addSecs(-60), "rclone did not answer within 40 s"));
+        const QByteArray before = readBytes(identityHoldPath(a.paths.appState));
+        {
+            const IdentityLock other(a.paths.appState);
+            QVERIFY(other.held());
+            QElapsedTimer clock;
+            clock.start();
+            const IdentityOutcome outcome = retryIdentity(a.paths, a.record, a.identity, now);
+            QVERIFY2(clock.elapsed() < 1000, qPrintable(QString::number(clock.elapsed())));
+            QCOMPARE(outcome.result, QString("skipped"));
+            QCOMPARE(outcome.reason, QString("another check of this account is under way"));
+            QCOMPARE(readBytes(identityHoldPath(a.paths.appState)), before);
+            QVERIFY(rcloneCalls(dir.path()).isEmpty());
+        }
+        QCOMPARE(retryIdentity(a.paths, a.record, a.identity, now).result, QString("matched"));
+    }
+
+    // A hold written or lifted while the retry reads (only a writer that
+    // skipped identity.lock could, so that newer word wins) is left as it
+    // is: the retry writes nothing, not even the record, and says so.
+    void newerSignInWinsOverARetry()
+    {
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        for (const bool lifted : {false, true}) {
+            QTemporaryDir dir;
+            const HeldAccount a =
+                heldAccount(dir.path(), identityHold("unchecked", now.addSecs(-600), "rclone did not answer within 40 s"), "");
+            QTemporaryDir newer;
+            QString error;
+            QVERIFY2(writeIdentityHold(newer.path(), identityHold("otherAccount", now.addSecs(-5)), &error), qPrintable(error));
+            const QByteArray newerBytes = readBytes(identityHoldPath(newer.path()));
+            QVERIFY(write(dir.filePath("vv-hold-to"), identityHoldPath(a.paths.appState).toUtf8()));
+            if (!lifted)
+                QVERIFY(write(dir.filePath("vv-hold"), newerBytes));
+            const QByteArray record = readBytes(a.paths.accountRecord);
+            const IdentityOutcome outcome = retryIdentity(a.paths, a.record, a.identity, now);
+            QCOMPARE(outcome.result, QString("skipped"));
+            QCOMPARE(outcome.reason, QString("the hold changed while DriveSync checked the account"));
+            QCOMPARE(identityReads(dir.path()), 1);
+            if (lifted)
+                QVERIFY(!QFile::exists(identityHoldPath(a.paths.appState)));
+            else
+                QCOMPARE(readBytes(identityHoldPath(a.paths.appState)), newerBytes);
+            QCOMPARE(readBytes(a.paths.accountRecord), record);
+        }
+    }
+
+    // With no hold, drive-sync identity only says what is stored: no rclone
+    // call and no file written, identity.lock included. Legacy mode keeps
+    // no identity, so it is always missing there, and nothing appears.
+    void identityCommandWithoutHoldReadsNothing()
+    {
+        {
+            QTemporaryDir dir;
+            const HeldAccount a = heldAccount(dir.path(), IdentityHold());
+            const QMap<QString, QByteArray> before = filesUnder(dir.path());
+            const CommandResult json = identityCommand(a, {"--json"});
+            QCOMPARE(json.code, 0);
+            QCOMPARE(QJsonDocument::fromJson(json.out.toUtf8()).object(),
+                     (QJsonObject{{"ok", true}, {"error", ""}, {"identity", "stored"}, {"held", false}}));
+            QVERIFY(json.err.isEmpty());
+            const CommandResult text = identityCommand(a, {});
+            QCOMPARE(text.code, 0);
+            QCOMPARE(text.out, QString("identity stored\n"));
+            QVERIFY(text.err.isEmpty());
+            QCOMPARE(filesUnder(dir.path()), before);
+        }
+        {
+            QTemporaryDir dir;
+            const HeldAccount a = heldAccount(dir.path(), IdentityHold(), "");
+            const CommandResult json = identityCommand(a, {"--json"});
+            QCOMPARE(json.code, 0);
+            QCOMPARE(QJsonDocument::fromJson(json.out.toUtf8()).object(),
+                     (QJsonObject{{"ok", true}, {"error", ""}, {"identity", "missing"}, {"held", false}}));
+            QCOMPARE(identityCommand(a, {}).out, QString("identity not read yet\n"));
+            const QDateTime tried = QDateTime::fromSecsSinceEpoch(1794067200, QTimeZone::UTC);
+            QVERIFY(writeIdentityTry(a.paths.appState, QJsonObject{{"version", 1},
+                                                                    {"tried", tried.toSecsSinceEpoch()},
+                                                                    {"error", "rclone failed: offline"}}));
+            QCOMPARE(identityCommand(a, {}).out,
+                     QString("identity not stored yet (rclone failed: offline, tried %1)\n")
+                         .arg(tried.toLocalTime().toString("yyyy/MM/dd HH:mm")));
+            QVERIFY(rcloneCalls(dir.path()).isEmpty());
+            QVERIFY(!QFile::exists(a.paths.appState + "/identity.lock"));
+            const CommandResult usage = identityCommand(a, {"--bogus"});
+            QCOMPARE(usage.code, 1);
+            QCOMPARE(usage.err, QString("drive-sync: usage: drive-sync identity [--json]\n"));
+        }
+        {
+            QTemporaryDir dir;
+            BackendPaths paths = controlPaths(dir.path(), true);
+            paths.config = dir.filePath("config.json");
+            SyncConfig config = oldUnitConfig();
+            config.runOnlyWhen.clear();
+            QString error;
+            QVERIFY(saveSyncConfig(paths.config, config, &error));
+            const RecordTools record = recordTools(dir.path());
+            const IdentityTools identity = identityTools(dir.path());
+            const QMap<QString, QByteArray> before = filesUnder(dir.path());
+            const CommandResult json = identityCommand(paths, record, identity, {"--json"});
+            QCOMPARE(json.code, 0);
+            QCOMPARE(QJsonDocument::fromJson(json.out.toUtf8()).object(),
+                     (QJsonObject{{"ok", true}, {"error", ""}, {"identity", "missing"}, {"held", false}}));
+            QCOMPARE(filesUnder(dir.path()), before);
+            QVERIFY(filesNamed(dir.path(), "account.json").isEmpty());
+        }
+        QVERIFY(usageText().contains("drive-sync identity [--json]\n"));
+    }
+
+    // Whatever the retry finds, the command prints no root id, as text or
+    // as JSON, even when rclone's debug line comes with a run that failed.
+    // The JSON has exactly its four keys, and the exit says whether the
+    // account is still held.
+    void identityNeverPrintsTheId()
+    {
+        const QByteArray other = "0AAnotherGoogleAccount1";
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        struct Case {
+            QString name;
+            bool held;  // before the command
+            const char *stored;
+            QByteArray vvStderr;
+            QByteArray vvExit;
+            QString identity;
+            bool heldAfter;
+        };
+        const QList<Case> cases{
+            {"stored, no hold", false, kMadeUpRootId, rootIdLine(kMadeUpRootId), "0\n", "stored", false},
+            {"matched", true, kMadeUpRootId, rootIdLine(kMadeUpRootId), "0\n", "matched", false},
+            {"first id stored", true, "", rootIdLine(kMadeUpRootId), "0\n", "stored", false},
+            {"another account", true, kMadeUpRootId, rootIdLine(other), "0\n", "otherAccount", true},
+            {"failed run", true, kMadeUpRootId,
+             rootIdLine(other) + "2026/11/21 16:05:38 CRITICAL: Failed to lsjson: denied\n", "1\n", "unchecked", true},
+        };
+        for (const Case &c : cases)
+            for (const bool json : {true, false}) {
+                QTemporaryDir dir;
+                const HeldAccount a = heldAccount(
+                    dir.path(),
+                    c.held ? identityHold("unchecked", now.addSecs(-60), "rclone did not answer within 40 s") : IdentityHold(),
+                    c.stored);
+                QVERIFY(write(dir.filePath("vv-stderr"), c.vvStderr));
+                QVERIFY(write(dir.filePath("vv-exit"), c.vvExit));
+                const CommandResult r = identityCommand(a, json ? QStringList{"--json"} : QStringList{});
+                const QString name = c.name + (json ? " (json)" : " (text)");
+                const QString printed = r.out + r.err;
+                QVERIFY2(!printed.contains(kMadeUpRootId) && !printed.contains(other), qPrintable(name + ": " + printed));
+                QVERIFY2(r.code == (c.heldAfter ? 1 : 0), qPrintable(name + ": " + printed));
+                if (json) {
+                    const QJsonObject answer = QJsonDocument::fromJson(r.out.toUtf8()).object();
+                    QCOMPARE(answer.keys(), (QStringList{"error", "held", "identity", "ok"}));
+                    QCOMPARE(answer.value("identity").toString(), c.identity);
+                    QCOMPARE(answer.value("held").toBool(), c.heldAfter);
+                    QCOMPARE(answer.value("ok").toBool(), !c.heldAfter);
+                    QVERIFY2(answer.value("error").toString().isEmpty() != c.heldAfter, qPrintable(name));
+                } else {
+                    QVERIFY2((c.heldAfter ? r.err : r.out).endsWith('\n'), qPrintable(name));
+                    QVERIFY2((c.heldAfter ? r.out : r.err).isEmpty(), qPrintable(name));
+                }
+            }
+    }
+
+    // identity is how a hold is checked again, so the hold never refuses
+    // it: with each hold of holdCases the command answers with its own
+    // outcome, never the hold's refusal, and every hold but a live
+    // sign-in's is read again.
+    void identityIsNotHeld()
+    {
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        for (int i = 0; i < 4; ++i) {
+            QTemporaryDir dir;
+            const HeldAccount a = heldAccount(dir.path(), IdentityHold());
+            const HoldCase c = holdCases(a.paths.proc, now).at(i);
+            QString error;
+            QVERIFY2(writeIdentityHold(a.paths.appState, c.hold, &error), qPrintable(error));
+            const CommandResult r = identityCommand(a, {"--json"});
+            const QJsonObject answer = QJsonDocument::fromJson(r.out.toUtf8()).object();
+            QVERIFY2(!r.out.contains(c.refusal) && !r.err.contains(c.refusal), qPrintable(c.name + ": " + r.out));
+            if (c.name == "live pending") {
+                QCOMPARE(answer.value("identity").toString(), QString("skipped"));
+                QCOMPARE(answer.value("error").toString(),
+                         QString("DriveSync still holds this account and did not check it now: a sign-in of this account "
+                                 "is under way"));
+                QCOMPARE(identityReads(dir.path()), 0);
+            } else {
+                QVERIFY2(answer.value("identity").toString() == "matched", qPrintable(c.name + ": " + r.out));
+                QCOMPARE(r.code, 0);
+                QCOMPARE(identityReads(dir.path()), 1);
+            }
+        }
+    }
+
+    // The command goes through the machine's runOnlyWhen before it reaches
+    // the remote, as a sign-in does: a guard that says no skips the check.
+    void identityCommandHonoursTheMachineGuard()
+    {
+        QTemporaryDir dir;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const HeldAccount a = heldAccount(dir.path(), identityHold("otherAccount", now.addSecs(-60)));
+        QString error;
+        QVERIFY2(writeMachineGuard(machineGuardPath(a.paths.configRoot), "false", &error), qPrintable(error));
+        const QByteArray before = readBytes(identityHoldPath(a.paths.appState));
+        const CommandResult r = identityCommand(a, {"--json"});
+        QCOMPARE(r.code, 1);
+        const QJsonObject answer = QJsonDocument::fromJson(r.out.toUtf8()).object();
+        QCOMPARE(answer.value("identity").toString(), QString("skipped"));
+        QVERIFY2(answer.value("error").toString().startsWith(
+                     "DriveSync still holds this account and did not check it now: the runOnlyWhen check says no"),
+                 qPrintable(r.out));
+        QVERIFY(rcloneCalls(dir.path()).isEmpty());
+        QCOMPARE(readBytes(identityHoldPath(a.paths.appState)), before);
+        QVERIFY2(writeMachineGuard(machineGuardPath(a.paths.configRoot), "true", &error), qPrintable(error));
+        QCOMPARE(identityCommand(a, {"--json"}).code, 0);
+    }
+
+    // The watchdog checks a held account again every hour once the machine
+    // guard passes, and keeps its card in the account's notify-hold.json:
+    // the card at once, "still held" an hour later, "no longer held" when
+    // the hold goes. Silent while the guard says no, and nothing at all
+    // while the move's journal exists. Legacy mode keeps no identity: a hold
+    // there gets no retry and no card. main gives the watchdog and the
+    // identity command their tools.
+    void watchdogRetriesThenRemindsOfAHold()
+    {
+        QTemporaryDir dir;
+        const MoveHome h = makeAccountsHome(dir.path(), {"account1"});
+        const BackendPaths account = resolveAccounts(h.roots).accounts.first();
+        const NotifyIdentityTools identity{recordTools(dir.path()), identityTools(dir.path())};
+        QVERIFY(writeDump(dir.path(), QJsonObject{{"gdrive", shippedSection()}}));
+        AccountRecord record;
+        record.remote = "gdrive";
+        record.madeByDriveSync = true;
+        record.client = "shipped";
+        record.driveRootId = kMadeUpRootId;
+        QString error;
+        QVERIFY2(writeAccountRecord(account.accountRecord, record, &error), qPrintable(error));
+        QVERIFY(write(dir.filePath("vv-stderr"), rootIdLine("0AAnotherGoogleAccount1")));
+        const QDateTime now = QDateTime::fromSecsSinceEpoch(1794067200, QTimeZone::UTC);
+        QVERIFY2(writeIdentityHold(account.appState, identityHold("otherAccount", now.addSecs(-60)), &error),
+                 qPrintable(error));
+        const NotifierPaths tools = fakeNotifier(dir.path());
+        const QString bookkeeping = account.appState + "/notify-hold.json";
+
+        QCOMPARE(runWatchdogCommand(h.roots, h.tools, tools, now, identity), 0);
+        QCOMPARE(identityReads(dir.path()), 1);
+        QStringList sent = notifications(dir.path());
+        QCOMPARE(sent.size(), 1);
+        QVERIFY2(sent.at(0).contains(" -u critical ") && sent.at(0).contains(" Drive sync is held (Drive) ")
+                     && sent.at(0).contains("another Google account"),
+                 qPrintable(sent.at(0)));
+        QVERIFY(QFile::exists(bookkeeping));
+        QVERIFY(!readBytes(bookkeeping).contains(kMadeUpRootId));
+        // Within the hour it checks again, with no card; after it, the reminder.
+        QCOMPARE(runWatchdogCommand(h.roots, h.tools, tools, now.addSecs(1800), identity), 0);
+        QCOMPARE(identityReads(dir.path()), 2);
+        QCOMPARE(notifications(dir.path()).size(), 1);
+        QCOMPARE(runWatchdogCommand(h.roots, h.tools, tools, now.addSecs(3600), identity), 0);
+        sent = notifications(dir.path());
+        QCOMPARE(sent.size(), 2);
+        QVERIFY2(sent.at(1).contains(" Drive sync is still held (Drive) "), qPrintable(sent.at(1)));
+
+        // The guard says no: no check and no card.
+        QVERIFY2(writeMachineGuard(machineGuardPath(h.roots.configRoot), "false", &error), qPrintable(error));
+        QCOMPARE(runWatchdogCommand(h.roots, h.tools, tools, now.addSecs(7200), identity), 0);
+        QCOMPARE(identityReads(dir.path()), 3);
+        QCOMPARE(notifications(dir.path()).size(), 2);
+        QVERIFY(QFile::remove(machineGuardPath(h.roots.configRoot)));
+
+        // The move's journal, held by a live drive-sync: no account is looked at.
+        const QByteArray kept = readBytes(bookkeeping);
+        QVERIFY(write(migrationJournalPath(h.roots.stateRoot), "{\"version\": 1}\n"));
+        QVERIFY(write(takeoverLockPath(h.roots.stateRoot), QByteArray::number(QCoreApplication::applicationPid())));
+        const qsizetype shown = notifications(dir.path()).size();
+        QCOMPARE(runWatchdogCommand(h.roots, h.tools, tools, now.addSecs(10800), identity), 0);
+        QCOMPARE(identityReads(dir.path()), 3);
+        for (const QString &card : notifications(dir.path()).mid(shown))
+            QVERIFY2(!card.contains(" held"), qPrintable(card));
+        QCOMPARE(readBytes(bookkeeping), kept);
+        QVERIFY(QFile::remove(migrationJournalPath(h.roots.stateRoot)));
+        QVERIFY(QFile::remove(takeoverLockPath(h.roots.stateRoot)));
+
+        // The right token is back: the hold goes, and the card says so.
+        QVERIFY(write(dir.filePath("vv-stderr"), rootIdLine(kMadeUpRootId)));
+        const int before = int(notifications(dir.path()).size());
+        QCOMPARE(runWatchdogCommand(h.roots, h.tools, tools, now.addSecs(14400), identity), 0);
+        QCOMPARE(identityReads(dir.path()), 4);
+        QVERIFY(!QFile::exists(identityHoldPath(account.appState)));
+        sent = notifications(dir.path());
+        QCOMPARE(sent.size(), before + 1);
+        QVERIFY2(sent.last().contains(" Drive sync is no longer held (Drive) "), qPrintable(sent.last()));
+        QVERIFY(calls(dir.path()).contains("omarchy notification dismiss Drive sync is held (Drive)"));
+        QVERIFY(calls(dir.path()).contains("omarchy notification dismiss Drive sync is still held (Drive)"));
+        QVERIFY(!QFile::exists(bookkeeping));
+        QCOMPARE(runWatchdogCommand(h.roots, h.tools, tools, now.addSecs(18000), identity), 0);
+        QCOMPARE(notifications(dir.path()).size(), before + 1);
+        QCOMPARE(identityReads(dir.path()), 4);
+
+        // Legacy mode: a hold file there still holds, but nothing reads it again or cards it.
+        QTemporaryDir legacyDir;
+        BackendPaths paths = controlPaths(legacyDir.path(), true);
+        paths.systemctl = watchdogSystemctl(legacyDir.path(), "loaded", "active", "enabled");
+        SyncConfig config = oldUnitConfig();
+        config.runOnlyWhen.clear();
+        QVERIFY2(writeIdentityHold(paths.appState, identityHold("otherAccount", now.addSecs(-60)), &error),
+                 qPrintable(error));
+        const NotifyIdentityTools legacyTools{recordTools(legacyDir.path()), identityTools(legacyDir.path())};
+        const NotifierPaths legacyCards = fakeNotifier(legacyDir.path());
+        const WatchdogHome w = watchdogHome(paths, config);
+        QCOMPARE(runWatchdogCommand(w.roots, w.tools, legacyCards, now, legacyTools), 0);
+        QVERIFY(rcloneCalls(legacyDir.path()).isEmpty());
+        for (const QString &card : notifications(legacyDir.path()))
+            QVERIFY2(!card.contains(" held"), qPrintable(card));
+        QVERIFY(filesNamed(legacyDir.path(), "notify-hold.json").isEmpty());
+
+        const QByteArray main = readBytes(QString(SRCDIR) + "/../src/main.cpp");
+        QVERIFY(main.contains("runWatchdogCommand(roots, TakeoverPaths::defaults(), tools, now, identity)"));
+        QVERIFY(main.contains("runIdentityCommand(rest, paths, identity.record, identity.identity, out, err)"));
+    }
+
+    // The window checks a held account once, when its Backend starts: one
+    // "drive-sync identity --account <id> --json" child, with the account
+    // right after the command word, and never again for that Backend. None
+    // for a live sign-in's hold, or with no hold.
+    void windowRetriesAHeldAccountOnce()
+    {
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const QStringList ways{"unchecked", "otherAccount", "dead pending", "live pending", "no hold", "second account"};
+        for (const QString &way : ways) {
+            QTemporaryDir dir;
+            AccountRoots roots = accountRoots(dir.path());
+            roots.home = dir.path();
+            QVERIFY(makeLabelledAccount(roots, dir.path(), "account1", "Drive", QString()));
+            if (way == "second account")
+                QVERIFY(makeLabelledAccount(roots, dir.path(), "account2", "Drive2", QString()));
+            roots.base.self = fakeDriveSync(dir.path(), "{}");
+            const QString heldId = way == "second account" ? "account2" : "account1";
+            QString appState;
+            for (const BackendPaths &account : resolveAccounts(roots).accounts)
+                if (account.id == heldId)
+                    appState = account.appState;
+            QVERIFY(!appState.isEmpty());
+            QString error;
+            const QDateTime since = now.addSecs(-60);
+            const IdentityHold hold = way == "otherAccount"   ? identityHold("otherAccount", since)
+                                      : way == "dead pending" ? identityHold("pending", since, QString(), 4343)
+                                      : way == "live pending" ? identityHold("pending", since, QString(), 4242)
+                                                              : identityHold("unchecked", since, "rclone did not answer within 40 s");
+            if (way == "live pending")
+                QVERIFY(fakeSignInProcess(roots.base.proc, 4242));
+            if (way != "no hold")
+                QVERIFY2(writeIdentityHold(appState, hold, &error), qPrintable(error));
+            const auto identityCalls = [&dir] {
+                return calls(dir.path()).filter(QRegularExpression("^drive-sync identity"));
+            };
+            const auto list = accountListOver(roots);
+            if (way == "live pending" || way == "no hold") {
+                QTest::qWait(500);
+                QVERIFY2(identityCalls().isEmpty(), qPrintable(way + ": " + identityCalls().join('\n')));
+                continue;
+            }
+            QTRY_COMPARE_WITH_TIMEOUT(int(identityCalls().size()), 1, 5000);
+            QCOMPARE(identityCalls().first(), "drive-sync identity --account " + heldId + " --json");
+            for (Backend *backend : list->backends()) {
+                backend->refresh();
+                backend->reloadConfig();
+            }
+            QTest::qWait(500);
+            QVERIFY2(identityCalls().size() == 1, qPrintable(way + ": " + identityCalls().join('\n')));
+        }
+    }
+
+    // Step 5.3, Task 9: the user's own client comes as the two fields or as
+    // the file Google downloads, whitespace around it included; a JSON that
+    // gives no client, gives it twice or gives it in the wrong types is
+    // refused, and no refusal quotes the id or the secret.
+    void ownClientParsesBothShapes()
+    {
+        const OAuthClient own = ownClient();
+        QString error;
+        for (const QByteArray &input : {ownClientFields(), googleClientFile(), ownClientFields() + "\n",
+                                        "  " + googleClientFile() + "\r\n"}) {
+            const auto client = parseOwnClient(input, &error);
+            QVERIFY2(client, qPrintable(error));
+            QCOMPARE(client->id, own.id);
+            QCOMPARE(client->secret, own.secret);
+        }
+        QJsonObject both = QJsonDocument::fromJson(googleClientFile()).object();
+        both.insert("clientId", own.id);
+        both.insert("clientSecret", own.secret);
+        QJsonObject numbers = QJsonDocument::fromJson(ownClientFields()).object();
+        numbers.insert("clientSecret", 12345);
+        const QList<QPair<QByteArray, QString>> refused{
+            {"not json", "the client is not a JSON object: give {\"clientId\": ..., \"clientSecret\": ...} or the file "
+                         "Google downloads for a Desktop app client"},
+            {"[]", "the client is not a JSON object: give {\"clientId\": ..., \"clientSecret\": ...} or the file Google "
+                   "downloads for a Desktop app client"},
+            {"{}", "no client in what was given: give {\"clientId\": ..., \"clientSecret\": ...} or the file Google "
+                   "downloads for a Desktop app client"},
+            {QJsonDocument(QJsonObject{{"clientId", own.id}}).toJson(), "no client in what was given: give {\"clientId\": "
+                                                                       "..., \"clientSecret\": ...} or the file Google "
+                                                                       "downloads for a Desktop app client"},
+            {QJsonDocument(numbers).toJson(), "no client in what was given: give {\"clientId\": ..., \"clientSecret\": "
+                                              "...} or the file Google downloads for a Desktop app client"},
+            {QJsonDocument(both).toJson(), "the client is given twice, as installed and as clientId; give one"},
+        };
+        for (const auto &[input, expected] : refused) {
+            error.clear();
+            QVERIFY2(!parseOwnClient(input, &error), input.constData());
+            QCOMPARE(error, expected);
+        }
+    }
+
+    // A Web application client cannot sign in a desktop app through rclone's
+    // local address: refused with what to make instead.
+    void ownClientRefusesAWebClient()
+    {
+        QString error;
+        QVERIFY(!parseOwnClient(googleClientFile(ownClient(), "web"), &error));
+        QCOMPARE(error, QString("this is a Web application client; create one of type Desktop app"));
+        QJsonObject both = QJsonDocument::fromJson(googleClientFile()).object();
+        both.insert("web", QJsonDocument::fromJson(googleClientFile(ownClient(), "web")).object().value("web"));
+        QVERIFY(!parseOwnClient(QJsonDocument(both).toJson(), &error));
+        QCOMPARE(error, QString("this is a Web application client; create one of type Desktop app"));
+    }
+
+    // DriveSync writes the INI lines itself, so the id and the secret are
+    // checked whole and strictly: a line break (at the end too), a space, a
+    // quote, "=", the wrong suffix, upper case in the id, an empty or too
+    // long secret, all refused; and input over 64 KiB is refused before it
+    // is parsed, while 64 KiB exactly is read.
+    void ownClientChecksItsCharacters()
+    {
+        const OAuthClient own = ownClient();
+        const QString idError = "the client id is not a Google OAuth client id "
+                                "(<digits>-<letters and digits>.apps.googleusercontent.com)";
+        const QString secretError =
+            "the client secret is empty, longer than 256 characters, or has characters other than letters, digits, - "
+            "and _";
+        const QStringList ids{own.id + "\n", "\n" + own.id, own.id.left(10) + " " + own.id.mid(10),
+                              own.id.left(10) + "\"" + own.id.mid(10), own.id.left(10) + "=" + own.id.mid(10),
+                              own.id + ".evil", QString(own.id).replace(".com", ".org"),
+                              "123456789012-MadeUp.apps.googleusercontent.com", "-madeup.apps.googleusercontent.com",
+                              "123456789012-.apps.googleusercontent.com", ""};
+        QString error;
+        for (const QString &id : ids) {
+            error.clear();
+            QVERIFY2(!parseOwnClient(ownClientFields({id, own.secret}), &error), qPrintable(id));
+            QCOMPARE(error, idError);
+        }
+        const QStringList secrets{"", own.secret + "\n", "made up", "made\"up", "made=up", "made\\up", QString(257, 'a')};
+        for (const QString &secret : secrets) {
+            error.clear();
+            QVERIFY2(!parseOwnClient(ownClientFields({own.id, secret}), &error), qPrintable(secret));
+            QCOMPARE(error, secretError);
+            QVERIFY(!error.contains(own.id));
+        }
+        QVERIFY(parseOwnClient(ownClientFields({own.id, QString(256, 'a')}), &error));
+        const QByteArray fields = ownClientFields();
+        const QByteArray exactly = fields + QByteArray(kOwnClientMaxBytes - fields.size(), ' ');
+        QCOMPARE(exactly.size(), qsizetype(64 * 1024));
+        QVERIFY2(parseOwnClient(exactly, &error), qPrintable(error));
+        QVERIFY(!parseOwnClient(exactly + " ", &error));
+        QCOMPARE(error, QString("the client is more than 64 KiB, so DriveSync did not read it"));
+        QVERIFY(!parseOwnClient(QByteArray(65 * 1024, '{'), &error));
+        QCOMPARE(error, QString("the client is more than 64 KiB, so DriveSync did not read it"));
+
+        // The command reads no more than one byte past the limit, and says so.
+        QTemporaryDir dir;
+        const NewAccountHome h = newAccountHome(dir.path(), exactly + " ");
+        const CommandResult r = signInNew(h);
+        QCOMPARE(r.code, 1);
+        QCOMPARE(signInAnswer(r).value("error").toString(), QString("the client is more than 64 KiB, so DriveSync did not read it"));
+        QVERIFY(!QFileInfo::exists(h.roots.configRoot + "/accounts"));
+        QVERIFY(rcloneCalls(dir.path()).isEmpty());
+    }
+
+    // The account's rclone.conf is private from its first byte: its folder
+    // is 0700 and the file 0600 before anything is in it, as the fake rclone
+    // sees them when the sign-in starts; a file already there is refused, a
+    // folder made earlier is made 0700, and a remote name that could break
+    // the INI is refused.
+    void ownClientFileIsPrivateFromTheStart()
+    {
+        QTemporaryDir dir;
+        const OAuthClient own = ownClient();
+        const QString folder = dir.filePath("config/accounts/account1");
+        const QString file = folder + "/rclone.conf";
+        QVERIFY(QDir().mkpath(dir.filePath("config/accounts")));
+        QCOMPARE(writeOwnClientConfig(file, "drive-sync-account1", own), QString());
+        QCOMPARE(octalMode(folder), QString("700"));
+        QCOMPARE(octalMode(file), QString("600"));
+        QCOMPARE(readBytes(file), ownClientConf());
+        const QString again = writeOwnClientConfig(file, "drive-sync-account1", OAuthClient{own.id, "GOCSPX-another"});
+        QVERIFY2(again.startsWith("cannot write " + file), qPrintable(again));
+        QCOMPARE(readBytes(file), ownClientConf());
+        QVERIFY(QFile::remove(file));
+        QVERIFY(QFile::setPermissions(folder, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner | QFile::ReadGroup
+                                                  | QFile::ExeGroup | QFile::ReadOther | QFile::ExeOther));
+        QCOMPARE(octalMode(folder), QString("755"));
+        QCOMPARE(writeOwnClientConfig(file, "drive-sync-account1", own), QString());
+        QCOMPARE(octalMode(folder), QString("700"));
+        QVERIFY(QFile::remove(file));
+        for (const QString &name : {QString(), QString("a]b"), QString("a\nb"), QString("drive sync")}) {
+            QCOMPARE(writeOwnClientConfig(file, name, own), QString("the remote name %1 cannot be written").arg(name));
+            QVERIFY(!QFileInfo::exists(file));
+        }
+        QCOMPARE(writeOwnClientConfig(file, "drive-sync-account1", OAuthClient{own.id + "\n", own.secret}),
+                 QString("the client id is not a Google OAuth client id "
+                         "(<digits>-<letters and digits>.apps.googleusercontent.com)"));
+        QVERIFY(!QFileInfo::exists(file));
+
+        QTemporaryDir home;
+        const NewAccountHome h = newAccountHome(home.path());
+        QVERIFY(write(home.filePath("on-call.sh"), QString("[ \"$1 $2\" = \"config update\" ] && stat -c %a '%1' '%2' > "
+                                                           "'%3/modes-at-update'\n")
+                                                       .arg(h.folder, h.rcloneConf, home.path())
+                                                       .toUtf8()));
+        const CommandResult r = signInNew(h);
+        QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+        QCOMPARE(readBytes(home.filePath("modes-at-update")), QByteArray("700\n600\n"));
+        QCOMPARE(octalMode(h.rcloneConf), QString("600"));
+    }
+
+    // Neither the id nor the secret ever reaches rclone's argv or its
+    // environment, the command's output, the record or any file DriveSync
+    // writes but the account's own rclone.conf; rclone's error comes back
+    // with both scrubbed.
+    void ownClientNeverInArgvOrOutput()
+    {
+        const OAuthClient own = ownClient();
+        for (const QString &way : {QString("json"), QString("text"), QString("failed flow")}) {
+            QTemporaryDir dir;
+            const NewAccountHome h = newAccountHome(dir.path());
+            QVERIFY(write(dir.filePath("on-call.sh"), QString("env >> '%1/env.log'\n").arg(dir.path()).toUtf8()));
+            if (way == "failed flow") {
+                QVERIFY(write(dir.filePath("update-exit"), "1\n"));
+                QVERIFY(write(dir.filePath("update-stderr"), ("2026/11/22 10:00:00 CRITICAL: client " + own.id + " with "
+                                                              + own.secret + " refused\n")
+                                                                 .toUtf8()));
+            }
+            const CommandResult r = signInNew(h, way == "text" ? QStringList{} : QStringList{"--json"});
+            QVERIFY2((r.code == 0) == (way != "failed flow"), qPrintable(way + ": " + r.out + r.err));
+            if (way == "failed flow")
+                QCOMPARE(signInAnswer(r).value("error").toString(),
+                         QString("the Google sign-in did not finish: 2026/11/22 10:00:00 CRITICAL: client <client id> "
+                                 "with <client secret> refused"));
+            for (const QString &value : {own.id, own.secret}) {
+                QVERIFY2(!r.out.contains(value) && !r.err.contains(value), qPrintable(way + ": " + r.out + r.err));
+                for (const QStringList &call : rcloneCalls(dir.path()))
+                    QVERIFY2(!call.join(' ').contains(value), qPrintable(way + ": " + call.join(' ')));
+                QVERIFY2(!readBytes(dir.filePath("env.log")).contains(value.toUtf8()), qPrintable(way));
+                for (const QString &root : {h.roots.configRoot, h.roots.stateRoot})
+                    QVERIFY2(filesHolding(root, value.toUtf8(), h.rcloneConf).isEmpty(),
+                             qPrintable(way + ": " + filesHolding(root, value.toUtf8(), h.rcloneConf).join(", ")));
+            }
+            QVERIFY(!readBytes(dir.filePath("env.log")).isEmpty());
+        }
+    }
+
+    // The record and the rclone.conf exist before rclone first runs, and
+    // the sign-in's first rclone call is the browser flow itself.
+    void signinNewWritesTheRecordBeforeRclone()
+    {
+        QTemporaryDir dir;
+        const NewAccountHome h = newAccountHome(dir.path());
+        QVERIFY(write(dir.filePath("on-call.sh"),
+                      QString("[ \"$1 $2\" = \"config update\" ] && { cp '%1' '%3/seen-record'; cp '%2' '%3/seen-conf'; }\n")
+                          .arg(h.record, h.rcloneConf, dir.path())
+                          .toUtf8()));
+        const CommandResult r = signInNew(h);
+        QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+        QString error;
+        QVERIFY(write(dir.filePath("seen.json"), readBytes(dir.filePath("seen-record"))));
+        const auto seen = readAccountRecord(dir.filePath("seen.json"), &error);
+        QVERIFY2(seen, qPrintable(error));
+        QCOMPARE(seen->remote, QString("drive-sync-account1"));
+        QCOMPARE(seen->rcloneConfig, h.rcloneConf);
+        QCOMPARE(seen->madeByDriveSync, true);
+        QCOMPARE(seen->client, QString("own"));
+        QCOMPARE(seen->driveRootId, QString());
+        QCOMPARE(readBytes(dir.filePath("seen-conf")), ownClientConf());
+        QCOMPARE(rcloneCalls(dir.path()).value(0).mid(0, 3), (QStringList{"config", "update", "drive-sync-account1"}));
+        QVERIFY(isUnfinishedAdd(h.roots, "account1"));
+        QVERIFY(resolveAccounts(h.roots).accounts.isEmpty());
+    }
+
+    // {"account": "account1"} is the first line, before rclone's link and
+    // the answer; as text the account comes first on stdout.
+    void signinNewPrintsTheAccountFirst()
+    {
+        for (const bool json : {true, false}) {
+            QTemporaryDir dir;
+            const NewAccountHome h = newAccountHome(dir.path());
+            QVERIFY(write(dir.filePath("on-call.sh"),
+                          "[ \"$1 $2\" = \"config update\" ] && echo '2026/11/22 10:00:00 NOTICE: If your browser does "
+                          "not open automatically go to the following link: "
+                          "http://127.0.0.1:53682/auth?state=madeUpState123' >&2\n"));
+            const CommandResult r = signInNew(h, json ? QStringList{"--json"} : QStringList{});
+            QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+            const QStringList lines = r.out.split('\n', Qt::SkipEmptyParts);
+            if (json) {
+                QCOMPARE(lines.size(), 3);
+                QCOMPARE(QJsonDocument::fromJson(lines.at(0).toUtf8()).object(), (QJsonObject{{"account", "account1"}}));
+                QCOMPARE(QJsonDocument::fromJson(lines.at(1).toUtf8()).object(),
+                         (QJsonObject{{"link", "http://127.0.0.1:53682/auth?state=madeUpState123"}}));
+                QCOMPARE(QJsonDocument::fromJson(lines.at(2).toUtf8()).object(),
+                         (QJsonObject{{"ok", true}, {"error", ""}}));
+            } else {
+                QCOMPARE(lines, QStringList{"account account1"});
+                QVERIFY2(r.err.contains("http://127.0.0.1:53682/auth?state=madeUpState123"), qPrintable(r.err));
+            }
+        }
+    }
+
+    // The browser comes back to DriveSync's page: the flow passes it, in a
+    // private file, and its own --config.
+    void signinNewPassesTheSignInPage()
+    {
+        QTemporaryDir dir;
+        const NewAccountHome h = newAccountHome(dir.path());
+        const QStringList leftBefore = leftoverPages();
+        const CommandResult r = signInNew(h);
+        QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+        const QStringList update = rcloneCalls(dir.path()).value(0);
+        const QString page = pageArgument(update);
+        QVERIFY(!page.isEmpty());
+        QCOMPARE(update, (QStringList{"config", "update", "drive-sync-account1", "config_refresh_token", "true",
+                                      "config_template_file", page, "--config", h.rcloneConf}));
+        QVERIFY(readBytes(dir.filePath("page-seen.html")).contains("lang=\"en\""));
+        QCOMPARE(readBytes(dir.filePath("page-mode")), QByteArray("600\n"));
+        QCOMPARE(leftoverPages(), leftBefore);
+    }
+
+    // After the flow the root id is read through the account's own file,
+    // the listing being the token's check, and stored in its record; the
+    // add stays an unfinished one (5.4's setup takes it from there), and the
+    // id is never printed.
+    void signinNewStoresTheRootId()
+    {
+        QTemporaryDir dir;
+        const NewAccountHome h = newAccountHome(dir.path());
+        const CommandResult r = signInNew(h);
+        QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+        QString error;
+        const auto record = readAccountRecord(h.record, &error);
+        QVERIFY2(record, qPrintable(error));
+        QCOMPARE(record->driveRootId, QString(kMadeUpRootId));
+        QCOMPARE(record->client, QString("own"));
+        const QStringList config{"--config", h.rcloneConf};
+        const QList<QStringList> calls = rcloneCalls(dir.path());
+        QCOMPARE(calls.size(), qsizetype(3));
+        QCOMPARE(calls.at(1), (QStringList{"config", "dump"} + config));
+        QCOMPARE(calls.at(2), (QStringList{"-vv", "lsjson", "drive-sync-account1:", "--max-depth", "1", "--dirs-only",
+                                           "--low-level-retries", "1"}
+                               + config));
+        QVERIFY(!r.out.contains(kMadeUpRootId) && !r.err.contains(kMadeUpRootId));
+        QCOMPARE(readBytes(h.rcloneConf), ownClientConf());
+        QVERIFY(isUnfinishedAdd(h.roots, "account1"));
+        QVERIFY(!QFileInfo::exists(h.folder + "/config.json"));
+    }
+
+    // With no root id there is no identity to add the account with: the
+    // add is removed, whatever kept the id away.
+    void signinNewWithoutRootIdRemovesTheAdd()
+    {
+        const QStringList ways{"no root line", "failed listing", "root_folder_id"};
+        for (const QString &way : ways) {
+            QTemporaryDir dir;
+            const NewAccountHome h = newAccountHome(dir.path());
+            QString expected;
+            if (way == "no root line") {
+                QVERIFY(write(dir.filePath("vv-stderr"), "2026/11/22 10:00:01 DEBUG : nothing here\n"));
+                expected = "rclone printed no My Drive root id";
+            } else if (way == "failed listing") {
+                QVERIFY(write(dir.filePath("vv-stderr"), "2026/11/22 10:00:01 CRITICAL: Failed to lsjson: denied\n"));
+                QVERIFY(write(dir.filePath("vv-exit"), "1\n"));
+                expected = "rclone failed: Failed to lsjson: denied";
+            } else {
+                QJsonObject section = ownSection();
+                section.insert("root_folder_id", "0AFolderSetByHand123");
+                QVERIFY(writeDump(dir.path(), QJsonObject{{"drive-sync-account1", section}}));
+                expected = "the remote drive-sync-account1 sets root_folder_id, so DriveSync cannot tell which Google "
+                           "account it syncs with";
+            }
+            const CommandResult r = signInNew(h);
+            QCOMPARE(r.code, 1);
+            QCOMPARE(signInAnswer(r).value("error").toString(), expected);
+            QVERIFY2(!QFileInfo::exists(h.folder), qPrintable(way));
+            QVERIFY(QFileInfo::exists(h.roots.configRoot + "/accounts"));
+            QVERIFY(!isUnfinishedAdd(h.roots, "account1"));
+        }
+    }
+
+    // A flow that fails, runs out of time or is stopped (the window's
+    // Cancel, a SIGTERM) removes the add: no record, no rclone.conf, no
+    // config folder.
+    void signinNewFailureRemovesTheAdd()
+    {
+        for (const QString &way : {QString("failed"), QString("timeout"), QString("SIGTERM")}) {
+            QTemporaryDir dir;
+            NewAccountHome h = newAccountHome(dir.path());
+            CommandResult r;
+            if (way == "failed") {
+                QVERIFY(write(dir.filePath("update-exit"), "1\n"));
+                QVERIFY(write(dir.filePath("update-stderr"), "boom\n"));
+                r = signInNew(h);
+                QCOMPARE(signInAnswer(r).value("error").toString(), QString("the Google sign-in did not finish: boom"));
+            } else if (way == "timeout") {
+                QVERIFY(write(dir.filePath("update-hangs"), ""));
+                h.tools.timeoutMs = 300;
+                r = signInNew(h);
+                QVERIFY2(signInAnswer(r).value("error").toString().startsWith("the browser sign-in did not finish within"),
+                         qPrintable(r.out));
+            } else {
+                QVERIFY(write(dir.filePath("update-hangs"), ""));
+                QVERIFY(write(dir.filePath("on-call.sh"),
+                              QString("[ \"$1 $2\" = \"config update\" ] && touch '%1/hold-during-flow'\n").arg(dir.path()).toUtf8()));
+                h.tools.timeoutMs = 20000;
+                r = signInStoppedInTheFlow(h.paths, h.tools, dir.path(), {"--new", "--own-client", "--json"});
+                QCOMPARE(signInAnswer(r).value("error").toString(), QString("the sign-in was stopped before it finished"));
+            }
+            QCOMPARE(r.code, 1);
+            QVERIFY2(!QFileInfo::exists(h.folder), qPrintable(way));
+            QCOMPARE(identityReads(dir.path()), 0);
+        }
+    }
+
+    // An unfinished add of account1 is never reused (a working token would
+    // add whichever Google account it held): the next signin --new removes
+    // it and makes it again. A config folder holding anything DriveSync did
+    // not write, or a record DriveSync did not make, is refused, naming it,
+    // with nothing touched; an empty folder and a state folder left by a
+    // cancelled first setup are reused.
+    void signinNewRemakesAnUnfinishedAdd()
+    {
+        {
+            QTemporaryDir dir;
+            const NewAccountHome first = newAccountHome(dir.path());
+            QVERIFY(signInNew(first).code == 0);
+            const OAuthClient second{"210987654321-secondmadeupclient.apps.googleusercontent.com", "GOCSPX-second_made_up"};
+            QVERIFY(write(first.rcloneConf, ownClientConf() + "token = {\"access_token\":\"ya29.old\"}\n"));
+            const NewAccountHome h = newAccountHome(dir.path(), ownClientFields(second));
+            QVERIFY(writeDump(dir.path(), QJsonObject{{"drive-sync-account1", ownSection(second)}}));
+            QVERIFY(write(dir.filePath("vv-stderr"), rootIdLine("0ASecondAddRootId123")));
+            const CommandResult r = signInNew(h);
+            QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+            QCOMPARE(readBytes(h.rcloneConf), ownClientConf("drive-sync-account1", second));
+            QString error;
+            const auto record = readAccountRecord(h.record, &error);
+            QVERIFY2(record, qPrintable(error));
+            QCOMPARE(record->driveRootId, QString("0ASecondAddRootId123"));
+            QCOMPARE(QDir(h.folder).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot),
+                     (QStringList{"account.json", "rclone.conf"}));
+        }
+        for (const QString &way : {QString("foreign file"), QString("not DriveSync's record")}) {
+            QTemporaryDir dir;
+            const NewAccountHome h = newAccountHome(dir.path());
+            QVERIFY(signInNew(h).code == 0);
+            QString expected;
+            if (way == "foreign file") {
+                QVERIFY(write(h.folder + "/notes.txt", "mine\n"));
+                expected = h.folder + " holds notes.txt, which DriveSync did not write; nothing was changed";
+            } else {
+                QString error;
+                auto record = readAccountRecord(h.record, &error);
+                QVERIFY2(record, qPrintable(error));
+                record->madeByDriveSync = false;
+                record->client = "other";
+                QVERIFY(writeAccountRecord(h.record, *record, &error));
+                expected = h.folder + " holds account.json, which DriveSync did not write; nothing was changed";
+            }
+            const QMap<QString, QByteArray> before = filesUnder(h.folder);
+            QFile::remove(dir.filePath("rclone-calls.log"));
+            const CommandResult r = signInNew(h);
+            QCOMPARE(r.code, 1);
+            QCOMPARE(signInAnswer(r).value("error").toString(), expected);
+            QCOMPARE(filesUnder(h.folder), before);
+            QVERIFY(rcloneCalls(dir.path()).isEmpty());
+        }
+        {
+            QTemporaryDir dir;
+            const NewAccountHome h = newAccountHome(dir.path());
+            QVERIFY(QDir().mkpath(h.folder));
+            const QString state = h.roots.stateRoot + "/accounts/account1";
+            QVERIFY(QDir().mkpath(state) && write(state + "/fix.lock", "") && write(state + "/fix-dry-run.log", "old\n"));
+            const CommandResult r = signInNew(h);
+            QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+            QCOMPARE(octalMode(h.folder), QString("700"));
+            QCOMPARE(readBytes(state + "/fix-dry-run.log"), QByteArray("old\n"));
+        }
+    }
+
+    // Every new account signs in with the user's own client: --new alone
+    // refuses with what to pass, reading nothing and writing nothing;
+    // --own-client alone, or with --abandon, is a usage error.
+    void signinNewNeedsTheOwnClient()
+    {
+        QTemporaryDir dir;
+        const NewAccountHome h = newAccountHome(dir.path());
+        const CommandResult r = signInCommand(h.paths, h.tools, {"--new", "--json"});
+        QCOMPARE(r.code, 1);
+        QCOMPARE(signInAnswer(r).value("error").toString(),
+                 QString("signin --new needs --own-client: every new account signs in with a Google client of your "
+                         "own, given on stdin as {\"clientId\": ..., \"clientSecret\": ...} or as the file Google "
+                         "downloads for a Desktop app client"));
+        QCOMPARE(*h.reads, 0);
+        for (const QStringList &arguments :
+             {QStringList{"--own-client"}, QStringList{"--new", "--own-client", "--abandon"}, QStringList{"--new", "x"}}) {
+            const CommandResult usage = signInCommand(h.paths, h.tools, arguments);
+            QCOMPARE(usage.code, 1);
+            QVERIFY2(usage.err.startsWith("usage: drive-sync signin"), qPrintable(usage.err));
+        }
+        QCOMPARE(*h.reads, 0);
+        QVERIFY(!QFileInfo::exists(h.roots.configRoot + "/accounts"));
+        QVERIFY(rcloneCalls(dir.path()).isEmpty());
+        QVERIFY(usageText().contains("drive-sync signin --new --own-client [--json]    (the client on stdin)\n"));
+        QVERIFY(usageText().contains("drive-sync signin --abandon --account <id> [--json]\n"));
+        QVERIFY(usageText().contains("Every command but setup, takeover, watchdog, accounts and signin --new takes "
+                                     "--account <id>"));
+    }
+
+    // In 5.3 signin --new makes the first account only: with one or two
+    // accounts listed it refuses, and --account is a usage error; nothing is
+    // read or written.
+    void signinNewRefusedWithAnAccount()
+    {
+        for (const int count : {1, 2}) {
+            QTemporaryDir dir;
+            NewAccountHome h = newAccountHome(dir.path());
+            QVERIFY(makeLabelledAccount(h.roots, dir.path(), "account1", "Drive", QString()));
+            if (count == 2)
+                QVERIFY(makeLabelledAccount(h.roots, dir.path(), "account2", "Drive2", QString()));
+            const QMap<QString, QByteArray> before = filesUnder(h.roots.configRoot);
+            const CommandResult r = signInThroughDispatch(h.roots, h.tools, {"--new", "--own-client", "--json"});
+            QCOMPARE(r.code, 1);
+            QCOMPARE(signInAnswer(r).value("error").toString(),
+                     QString("DriveSync already syncs %1; adding another account comes in a later version")
+                         .arg(count == 1 ? "account1" : "account1, account2"));
+            const CommandResult withAccount =
+                signInThroughDispatch(h.roots, h.tools, {"--account", "account1", "--new", "--own-client", "--json"});
+            QCOMPARE(withAccount.code, 1);
+            QCOMPARE(signInAnswer(withAccount).value("error").toString(),
+                     QString("usage: drive-sync signin --new takes no --account"));
+            QCOMPARE(filesUnder(h.roots.configRoot), before);
+            QCOMPARE(*h.reads, 0);
+            QVERIFY(rcloneCalls(dir.path()).isEmpty());
+        }
+    }
+
+    // Legacy mode (the single config, before the move to account1) makes no
+    // new account: refused, and no accounts/ folder appears.
+    void signinNewRefusedInLegacyMode()
+    {
+        QTemporaryDir dir;
+        NewAccountHome h = newAccountHome(dir.path());
+        QVERIFY(writeAccountConfig(h.roots.configRoot + "/config.json", dir.filePath("Drive"), dir.filePath("drive-sync.log")));
+        QCOMPARE(resolveAccounts(h.roots).mode, QString("legacy"));
+        const QMap<QString, QByteArray> before = filesUnder(dir.path(), {"calls.log"});
+        for (const bool dispatched : {false, true}) {
+            const CommandResult r = dispatched ? signInThroughDispatch(h.roots, h.tools, {"--new", "--own-client", "--json"})
+                                               : signInNew(h);
+            QCOMPARE(r.code, 1);
+            QCOMPARE(signInAnswer(r).value("error").toString(),
+                     QString("signin --new needs the accounts layout, and this machine still runs %1; DriveSync moves "
+                             "it to account1 first")
+                         .arg(h.roots.configRoot + "/config.json"));
+        }
+        QVERIFY(!QFileInfo::exists(h.roots.configRoot + "/accounts"));
+        QCOMPARE(filesUnder(dir.path(), {"calls.log"}), before);
+        QCOMPARE(*h.reads, 0);
+    }
+
+    // The new account's rclone.conf is its own: rclone's shared file, with a
+    // section of the same name, keeps its bytes, and every rclone call of the
+    // sign-in names the account's file.
+    void signinNewKeepsTheSharedConfigAlone()
+    {
+        const QString shared = QString::fromLocal8Bit(qgetenv("RCLONE_CONFIG"));
+        QVERIFY(!shared.isEmpty());
+        const QByteArray sharedBytes = "[drive-sync-account1]\ntype = drive\n"
+                                       "client_id = 999999999999-sharedfile.apps.googleusercontent.com\n"
+                                       "client_secret = shared-secret\nscope = drive\n";
+        QVERIFY(write(shared, sharedBytes));
+        const auto restore = qScopeGuard([&shared] { write(shared, ""); });
+        QTemporaryDir dir;
+        const NewAccountHome h = newAccountHome(dir.path());
+        QVERIFY(write(dir.filePath("dump-shared"), "{\"drive-sync-account1\": {\"type\": \"local\"}}"));
+        const CommandResult r = signInNew(h);
+        QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+        QCOMPARE(readBytes(shared), sharedBytes);
+        const QList<QStringList> calls = rcloneCalls(dir.path());
+        QVERIFY(!calls.isEmpty());
+        for (const QStringList &call : calls)
+            QVERIFY2(call.join('\t').contains("--config\t" + h.rcloneConf), qPrintable(call.join(' ')));
+        QCOMPARE(readBytes(h.rcloneConf), ownClientConf());
+    }
+
+    // signin --abandon --account <id> removes an unfinished add, by the
+    // paths the resolver computes, and nothing else: an account with a
+    // config.json is refused with every file kept, a record that names
+    // rclone's shared file leaves that file alone, a sign-in still under way
+    // (its identity.lock) is refused, and an id with nothing there is no
+    // account.
+    void abandonRemovesOnlyAnUnfinishedAdd()
+    {
+        {
+            QTemporaryDir dir;
+            const NewAccountHome h = newAccountHome(dir.path());
+            QVERIFY(signInNew(h).code == 0);
+            QFile::remove(dir.filePath("rclone-calls.log"));
+            const CommandResult r = signInThroughDispatch(h.roots, h.tools, {"--account", "account1", "--abandon", "--json"});
+            QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+            QCOMPARE(signInAnswer(r), (QJsonObject{{"ok", true}, {"error", ""}}));
+            QVERIFY(!QFileInfo::exists(h.folder));
+            QVERIFY(QFileInfo::exists(h.roots.configRoot + "/accounts"));
+            QVERIFY(rcloneCalls(dir.path()).isEmpty());
+            const CommandResult none = signInThroughDispatch(h.roots, h.tools, {"--account", "account1", "--abandon", "--json"});
+            QCOMPARE(none.code, 1);
+            QCOMPARE(signInAnswer(none).value("error").toString(), QString("no account account1; accounts: none"));
+        }
+        {
+            QTemporaryDir dir;
+            const NewAccountHome h = newAccountHome(dir.path());
+            QVERIFY(signInNew(h).code == 0);
+            QVERIFY(writeAccountConfig(h.folder + "/config.json", dir.filePath("Drive"), dir.filePath("drive-sync.log")));
+            const QMap<QString, QByteArray> before = filesUnder(h.folder);
+            const CommandResult r = signInThroughDispatch(h.roots, h.tools, {"--account", "account1", "--abandon", "--json"});
+            QCOMPARE(r.code, 1);
+            QCOMPARE(signInAnswer(r).value("error").toString(),
+                     QString("account1 has a config (%1), so it is no unfinished add; nothing was removed")
+                         .arg(h.folder + "/config.json"));
+            QCOMPARE(filesUnder(h.folder), before);
+            // Straight to the command too, as if the config appeared after the choice.
+            BackendPaths paths = newAccountPaths(h.roots, "account1");
+            const CommandResult late = signInCommand(paths, h.tools, {"--abandon", "--json"});
+            QCOMPARE(filesUnder(h.folder), before);
+            QVERIFY2(late.code == 0, qPrintable(late.out));
+        }
+        {
+            const QString shared = QString::fromLocal8Bit(qgetenv("RCLONE_CONFIG"));
+            const QByteArray sharedBytes = "[drive-sync-account1]\ntype = drive\nscope = drive\n";
+            QVERIFY(write(shared, sharedBytes));
+            const auto restore = qScopeGuard([&shared] { write(shared, ""); });
+            QTemporaryDir dir;
+            const NewAccountHome h = newAccountHome(dir.path());
+            QVERIFY(signInNew(h).code == 0);
+            QString error;
+            auto record = readAccountRecord(h.record, &error);
+            QVERIFY2(record, qPrintable(error));
+            record->rcloneConfig = shared;
+            QVERIFY(writeAccountRecord(h.record, *record, &error));
+            const CommandResult r = signInThroughDispatch(h.roots, h.tools, {"--account", "account1", "--abandon", "--json"});
+            QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+            QVERIFY(!QFileInfo::exists(h.folder));
+            QCOMPARE(readBytes(shared), sharedBytes);
+        }
+        {
+            QTemporaryDir dir;
+            const NewAccountHome h = newAccountHome(dir.path());
+            QVERIFY(signInNew(h).code == 0);
+            const QMap<QString, QByteArray> before = filesUnder(h.folder);
+            const IdentityLock live(newAccountPaths(h.roots, "account1").appState);
+            QVERIFY(live.held());
+            const CommandResult r = signInThroughDispatch(h.roots, h.tools, {"--account", "account1", "--abandon", "--json"});
+            QCOMPARE(r.code, 1);
+            QCOMPARE(signInAnswer(r).value("error").toString(), QString("a sign-in of account1 is under way; nothing was removed"));
+            QCOMPARE(filesUnder(h.folder), before);
+            // And signin --new while that one runs.
+            const CommandResult second = signInNew(h);
+            QCOMPARE(second.code, 1);
+            QCOMPARE(signInAnswer(second).value("error").toString(), QString("another sign-in of account1 is under way"));
+            QCOMPARE(filesUnder(h.folder), before);
+        }
+    }
+
+    // The real rclone 1.75.2 signs in the section DriveSync wrote: with the
+    // token address on a closed port and the sandbox's xdg-open, it opens
+    // the browser on its /auth address (DriveSync prints the link, and
+    // rclone then waits for the code), which sends the browser to Google
+    // with the made-up client_id; rclone's argv holds no client; the file
+    // and its folder are 0600 and 0700 while it runs; a SIGTERM (the
+    // window's Cancel) ends it, and the add is gone, the shared file as it
+    // was.
+    void signinNewRealRcloneSignsAWrittenSection()
+    {
+        const QString rclone = QStandardPaths::findExecutable("rclone");
+        if (rclone.isEmpty())
+            QSKIP("rclone is not installed");
+        QVERIFY2(waitForRclonePort(), kRclonePortBusy);
+        QTemporaryDir dir;
+        NewAccountHome h = newAccountHome(dir.path());
+        h.tools.rclone = rclone;
+        h.tools.timeoutMs = 20000;
+        const OAuthClient own = ownClient();
+        const QString shared = QString::fromLocal8Bit(qgetenv("RCLONE_CONFIG"));
+        const QByteArray sharedBytes = "[drive-sync-account1]\ntype = drive\n"
+                                       "client_id = 999999999999-sharedfile.apps.googleusercontent.com\n"
+                                       "client_secret = shared-secret\nscope = drive\n";
+        QVERIFY(write(shared, sharedBytes));
+        const auto restoreShared = qScopeGuard([&shared] { write(shared, ""); });
+        qputenv("RCLONE_DRIVE_TOKEN_URL", "http://127.0.0.1:9/token");
+        const auto restoreToken = qScopeGuard([] { qunsetenv("RCLONE_DRIVE_TOKEN_URL"); });
+        const QString opened = QFileInfo(shared).absolutePath() + "/opened.log";
+        const qsizetype openedBefore = readBytes(opened).count('\n');
+        const QStringList leftBefore = leftoverPages();
+
+        QString url, folderMode, fileMode;
+        QByteArray argv, redirect;
+        struct sigaction mine {}, previous {};
+        mine.sa_handler = [](int) {};
+        sigemptyset(&mine.sa_mask);
+        sigaction(SIGTERM, &mine, &previous);
+        std::thread browser([&] {
+            QDeadlineTimer deadline(15000);
+            while (!deadline.hasExpired()) {
+                const QList<QByteArray> lines = readBytes(opened).split('\n');
+                if (lines.size() - 1 > openedBefore) {
+                    url = QString::fromUtf8(lines.at(openedBefore)).trimmed();
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            folderMode = octalMode(h.folder);
+            fileMode = octalMode(h.rcloneConf);
+            argv = processArguments(QByteArray("config") + '\0' + "update" + '\0' + "drive-sync-account1" + '\0');
+            const qsizetype at = url.indexOf("/auth");
+            if (at >= 0)
+                redirect = answerFromRclonePort(url.mid(at).toUtf8());
+            ::kill(::getpid(), SIGTERM);
+        });
+        const CommandResult r = signInNew(h);
+        browser.join();
+        sigaction(SIGTERM, &previous, nullptr);
+
+        const QStringList lines = r.out.split('\n', Qt::SkipEmptyParts);
+        QVERIFY2(lines.size() >= 3, qPrintable(r.out + r.err));
+        QCOMPARE(QJsonDocument::fromJson(lines.first().toUtf8()).object(), (QJsonObject{{"account", "account1"}}));
+        QVERIFY2(QJsonDocument::fromJson(lines.at(1).toUtf8()).object().value("link").toString().startsWith(
+                     "http://127.0.0.1:53682/auth?state="),
+                 qPrintable(r.out));
+        QVERIFY2(url.startsWith("http://127.0.0.1:53682/auth?state="), qPrintable(url));
+        QCOMPARE(folderMode, QString("700"));
+        QCOMPARE(fileMode, QString("600"));
+        QVERIFY2(!argv.isEmpty(), "rclone's config update was not found running");
+        QVERIFY(argv.contains(h.rcloneConf.toUtf8()));
+        QVERIFY(!argv.contains(own.id.toUtf8()) && !argv.contains(own.secret.toUtf8()));
+        QVERIFY2(redirect.contains("client_id=" + own.id.toUtf8()), redirect.constData());
+        QVERIFY(!redirect.contains(own.secret.toUtf8()));
+        QCOMPARE(r.code, 1);
+        QCOMPARE(signInAnswer(r).value("error").toString(), QString("the sign-in was stopped before it finished"));
+        QVERIFY(!r.out.contains(own.id) && !r.err.contains(own.id) && !r.out.contains(own.secret)
+                && !r.err.contains(own.secret));
+        QVERIFY(!QFileInfo::exists(h.folder));
+        QCOMPARE(readBytes(shared), sharedBytes);
+        QCOMPARE(leftoverPages(), leftBefore);
     }
 
     void abandonKeepsASignedInRemote()
@@ -7884,17 +12788,24 @@ private slots:
         // The real SetupDialog.qml over a stand-in controller: a click
         // outside must not drop a sign-in that waits for the browser.
         QQmlEngine engine;
-        QQmlPropertyMap controller, theme, translator;
+        QQmlPropertyMap controller, theme, translator, backend;
         controller.insert("state", "idle");
         controller.insert("detail", "");
+        controller.insert("reason", "");
         controller.insert("folder", "/home/someone/Drive");
         controller.insert("link", "");
         theme.insert("radius", 8);
         theme.insert("accent", QColor("#7aa2f7"));
         translator.insert("language", "en");
+        // The dialog's "again" texts read the account shown.
+        backend.insert("status", "ok");
+        backend.insert("causeKind", "");
+        backend.insert("causeDetail", "");
+        backend.insert("accountId", "");
         engine.rootContext()->setContextProperty("setupController", &controller);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("backend", &backend);
         // The dialog's tree of cloud folders, over a made-up drive-sync.
         QTemporaryDir dir;
         fakeSettingsDrivesync(dir.path());
@@ -7933,6 +12844,235 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(dialog, "openSetup"));
         QTRY_COMPARE(tree.rows().size(), 1);
         QVERIFY(calls(dir.path()).contains("folders --remote drive-sync: --json"));
+    }
+
+    void setupControllerKeepsTheSignInReason()
+    {
+        // signin --json names why a sign-in again ended held or refused
+        // ("reason"); the dialog words its answer by it.
+        QTemporaryDir dir;
+        SetupController controller(fakeSetupDrivesync(dir.path()), dir.filePath("Drive"));
+        QCOMPARE(controller.reason(), QString());
+        for (const QString &reason : {QString("otherAccount"), QString("unchecked"), QString("busy")}) {
+            QVERIFY(write(dir.filePath("signin-answer"),
+                          QJsonDocument(QJsonObject{{"ok", false}, {"error", "refused: " + reason}, {"reason", reason}})
+                              .toJson(QJsonDocument::Compact)));
+            controller.signIn("account1");
+            QTRY_COMPARE(controller.state(), QString("failed"));
+            QCOMPARE(controller.reason(), reason);
+            QCOMPARE(controller.detail(), "refused: " + reason);
+        }
+        // An answer with no reason, and a sign-in that works, leave none.
+        QVERIFY(write(dir.filePath("signin-answer"), R"({"ok":false,"error":"the browser said no"})"));
+        controller.signIn("account1");
+        QTRY_COMPARE(controller.detail(), QString("the browser said no"));
+        QCOMPARE(controller.reason(), QString());
+        QVERIFY(write(dir.filePath("signin-answer"), R"({"ok":false,"error":"x","reason":"busy"})"));
+        controller.signIn("account1");
+        QTRY_COMPARE(controller.reason(), QString("busy"));
+        QVERIFY(write(dir.filePath("signin-answer"), R"({"ok":true,"error":""})"));
+        controller.signIn("account1");
+        QCOMPARE(controller.reason(), QString());  // cleared as the sign-in starts
+        QTRY_COMPARE(controller.state(), QString("signedIn"));
+        QCOMPARE(controller.reason(), QString());
+    }
+
+    void setupDialogExplainsAHeldAccount()
+    {
+        // The real SetupDialog.qml with "again", over stand-ins: what it says
+        // before the sign-in on a held account, and the answers it words by
+        // the command's reason.
+        QQmlEngine engine;
+        QQmlPropertyMap controller, theme, translator, backend;
+        controller.insert("state", "idle");
+        controller.insert("detail", "");
+        controller.insert("reason", "");
+        controller.insert("folder", "/home/someone/Drive");
+        controller.insert("link", "");
+        theme.insert("radius", 8);
+        theme.insert("accent", QColor("#7aa2f7"));
+        translator.insert("language", "en");
+        backend.insert("status", "failed");
+        backend.insert("causeKind", "signIn");
+        backend.insert("causeDetail", "");
+        backend.insert("accountId", "account1");
+        engine.rootContext()->setContextProperty("setupController", &controller);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        QTemporaryDir dir;
+        fakeSettingsDrivesync(dir.path());
+        FolderTree tree(dir.filePath("drive-sync"));
+        LocalTree localTree;
+        FilterEditor filterEditor;
+        engine.rootContext()->setContextProperty("folderTree", &tree);
+        engine.rootContext()->setContextProperty("localTree", &localTree);
+        engine.rootContext()->setContextProperty("filterEditor", &filterEditor);
+        QTest::failOnWarning(QRegularExpression("ReferenceError|TypeError"));
+        QQmlComponent component(&engine);
+        component.setData(QString("import QtQuick\nimport QtQuick.Controls\nimport \"%1\"\n"
+                                  "ApplicationWindow { width: 800; height: 600; visible: true\n"
+                                  "  property alias dialog: d\n  SetupDialog { id: d } }\n")
+                              .arg(QUrl::fromLocalFile(QString(SRCDIR) + "/../src").toString())
+                              .toUtf8(),
+                          QUrl());
+        std::unique_ptr<QObject> window(component.create());
+        QVERIFY2(window, qPrintable(component.errorString()));
+        QObject *dialog = window->property("dialog").value<QObject *>();
+        QVERIFY(dialog);
+        QVERIFY(QMetaObject::invokeMethod(dialog, "openAgain"));
+        const auto intro = [&] { return dialog->property("introText").toString(); };
+        const auto answer = [&] { return dialog->property("answerText").toString(); };
+        // Not held: the token Google refused, as in 5.2.
+        QTRY_VERIFY2(intro().startsWith("Google no longer accepts DriveSync's sign-in"), qPrintable(intro()));
+        // Held for another Google account: sign in with the right one.
+        backend.insert("status", "accountHeld");
+        backend.insert("causeKind", "otherAccount");
+        QTRY_VERIFY2(intro().contains("another Google account than the one this folder syncs with"), qPrintable(intro()));
+        QVERIFY2(intro().contains("the right account"), qPrintable(intro()));
+        // Held because DriveSync could not tell: the reason is shown.
+        backend.insert("causeKind", "unchecked");
+        backend.insert("causeDetail", "rclone did not answer within 40 s");
+        QTRY_VERIFY2(intro().contains("could not check which Google account"), qPrintable(intro()));
+        QVERIFY2(intro().contains("rclone did not answer within 40 s"), qPrintable(intro()));
+        // No text names a key or a disconnect (until 5.5).
+        for (const QString &text : {intro()}) {
+            QVERIFY2(!text.contains("disconnect", Qt::CaseInsensitive), qPrintable(text));
+            QVERIFY2(!text.contains("Press"), qPrintable(text));
+        }
+
+        // The answers, keyed on the reason; the command's own text otherwise.
+        controller.insert("state", "failed");
+        controller.insert("reason", "otherAccount");
+        controller.insert("detail", "the browser signed in to another Google account than the one this folder syncs "
+                                    "with; sign in again with that account");
+        QTRY_VERIFY2(answer().contains("another Google account than the one this folder syncs with"), qPrintable(answer()));
+        QVERIFY2(answer().contains("nothing syncs"), qPrintable(answer()));
+        controller.insert("reason", "unchecked");
+        controller.insert("detail", "DriveSync could not check which Google account the sign-in returned: rclone failed: "
+                                    "no route to host");
+        QTRY_VERIFY2(answer().contains("could not check which Google account the sign-in returned"), qPrintable(answer()));
+        // The reason once, without the command's English sentence around it.
+        QVERIFY2(answer().contains("rclone failed: no route to host"), qPrintable(answer()));
+        QCOMPARE(answer().count("could not check"), 1);
+        // The dialog cuts the command's own sentence by its text, so that
+        // text must stay the one signin.cpp answers.
+        const QString prefix = "DriveSync could not check which Google account the sign-in returned: ";
+        QVERIFY(readBytes(QString(SRCDIR) + "/../src/signin.cpp")
+                    .contains(QByteArray("kUncheckedRefusal[] = \"") + prefix.toUtf8() + "\";"));
+        QVERIFY(readBytes(QString(SRCDIR) + "/../src/SetupDialog.qml")
+                    .contains(QByteArray("const prefix = \"") + prefix.toUtf8() + "\""));
+        QVERIFY2(answer().contains("every hour"), qPrintable(answer()));
+        controller.insert("reason", "busy");
+        controller.insert("detail", "a run of this account is under way; sign in when it ends");
+        QTRY_VERIFY2(answer().contains("A run of this account is under way"), qPrintable(answer()));
+        controller.insert("reason", "");
+        controller.insert("detail", "the browser said no");
+        QTRY_COMPARE(answer(), QString("the browser said no"));
+        for (const QString &reason : {QString("otherAccount"), QString("unchecked"), QString("busy")}) {
+            controller.insert("reason", reason);
+            QTRY_VERIFY(answer() != "the browser said no");
+            QVERIFY2(!answer().contains("disconnect", Qt::CaseInsensitive), qPrintable(answer()));
+        }
+        // In Portuguese, every one of those texts comes from the catalog.
+        QFile catalog(QString(SRCDIR) + "/../src/i18n/pt-BR.json");
+        QVERIFY(catalog.open(QIODevice::ReadOnly));
+        const QJsonObject strings = QJsonDocument::fromJson(catalog.readAll()).object();
+        for (const char *key :
+             {"The last sign-in returned another Google account than the one this folder syncs with, so nothing syncs. "
+              "Your browser opens Google's sign-in page: sign in with the right account.",
+              "DriveSync could not check which Google account the last sign-in returned, so nothing syncs until it can: "
+              "%1. Your browser opens Google's sign-in page, and DriveSync checks the account it returns.",
+              "The browser signed in to another Google account than the one this folder syncs with, so DriveSync holds "
+              "it and nothing syncs. Sign in again with the right account.",
+              "DriveSync could not check which Google account the sign-in returned, so nothing syncs until it can: %1. "
+              "It checks again every hour.",
+              "A run of this account is under way, so DriveSync did not sign in. Sign in again when it ends."})
+            QVERIFY2(strings.contains(key), key);
+    }
+
+    void statusPanelExplainsAHeldAccount()
+    {
+        // The real StatusPanel.qml over a stand-in backend: the headline,
+        // the detail by cause, and the sign-in again button.
+        QQmlEngine engine;
+        QQmlPropertyMap theme, translator, backend, clockFormat;
+        theme.insert("radius", 8);
+        theme.insert("accent", QColor("#7aa2f7"));
+        translator.insert("language", "en");
+        clockFormat.insert("timeFormat", "HH:mm");
+        backend.insert("status", "accountHeld");
+        backend.insert("tone", "error");
+        backend.insert("causeKind", "otherAccount");
+        backend.insert("causeDetail", "");
+        backend.insert("managed", true);
+        backend.insert("runs", QVariantList());
+        backend.insert("conflicts", QVariantList());
+        backend.insert("warnings", QStringList());
+        backend.insert("notices", QVariantList());
+        backend.insert("currentRun", QVariantMap());
+        backend.insert("typicalSeconds", 0);
+        backend.insert("serviceUnit", "drive-sync@account1.service");
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("clockFormat", &clockFormat);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        QTest::failOnWarning(QRegularExpression("ReferenceError|TypeError"));
+        QQmlComponent component(&engine);
+        component.setData(QString("import QtQuick\nimport QtQuick.Controls\nimport \"%1\"\n"
+                                  "ApplicationWindow { width: 800; height: 600; visible: true\n"
+                                  "  property alias panel: p\n  StatusPanel { id: p; width: 760 } }\n")
+                              .arg(QUrl::fromLocalFile(QString(SRCDIR) + "/../src").toString())
+                              .toUtf8(),
+                          QUrl());
+        std::unique_ptr<QObject> window(component.create());
+        QVERIFY2(window, qPrintable(component.errorString()));
+        QObject *panel = window->property("panel").value<QObject *>();
+        QVERIFY(panel);
+        const auto call = [&](const char *function) {
+            QVariant result;
+            QMetaObject::invokeMethod(panel, function, Q_RETURN_ARG(QVariant, result));
+            return result.toString();
+        };
+        QCOMPARE(call("headline"), QString("Sync is held"));
+        QVERIFY2(call("details").contains("another Google account than the one this folder syncs with"),
+                 qPrintable(call("details")));
+        QVERIFY2(call("details").contains("Sign in again…"), qPrintable(call("details")));
+        QVERIFY(panel->property("signInOffered").toBool());
+        backend.insert("causeKind", "unchecked");
+        backend.insert("causeDetail", "the sign-in stopped before DriveSync could check the account");
+        QTRY_VERIFY2(call("details").contains("could not check which Google account"), qPrintable(call("details")));
+        QVERIFY2(call("details").contains("the sign-in stopped before DriveSync could check the account"),
+                 qPrintable(call("details")));
+        QVERIFY2(call("details").contains("every hour"), qPrintable(call("details")));
+        QVERIFY(panel->property("signInOffered").toBool());
+        // No key and no disconnect in what it says (until 5.5).
+        for (const QString &text : {call("headline"), call("details")}) {
+            QVERIFY2(!text.contains("disconnect", Qt::CaseInsensitive), qPrintable(text));
+            QVERIFY2(!text.contains("Press"), qPrintable(text));
+        }
+        // The button stays for a refused token, and goes otherwise.
+        backend.insert("status", "failed");
+        backend.insert("causeKind", "signIn");
+        QTRY_VERIFY(panel->property("signInOffered").toBool());
+        backend.insert("causeKind", "error");
+        QTRY_VERIFY(!panel->property("signInOffered").toBool());
+        backend.insert("status", "ok");
+        QTRY_VERIFY(!panel->property("signInOffered").toBool());
+        // A held account the window does not run (no such case today) offers nothing.
+        backend.insert("status", "accountHeld");
+        backend.insert("managed", false);
+        QTRY_VERIFY(!panel->property("signInOffered").toBool());
+        QFile catalog(QString(SRCDIR) + "/../src/i18n/pt-BR.json");
+        QVERIFY(catalog.open(QIODevice::ReadOnly));
+        const QJsonObject strings = QJsonDocument::fromJson(catalog.readAll()).object();
+        for (const char *key :
+             {"Sync is held",
+              "The last sign-in returned another Google account than the one this folder syncs with, so nothing syncs. "
+              "Use Sign in again… with the right account.",
+              "DriveSync could not check which Google account the last sign-in returned, so nothing syncs until it can: "
+              "%1. It checks again every hour; Sign in again… checks it now."})
+            QVERIFY2(strings.contains(key), key);
     }
 
     void cancellingAFirstSetupFixUndoesTheSetup()
@@ -10373,7 +15513,8 @@ esac
 
         // The others act on the only account.
         for (const QString &command :
-             {QString("fix"), QString("deletes"), QString("settings"), QString("folders"), QString("signin")}) {
+             {QString("fix"), QString("deletes"), QString("settings"), QString("folders"), QString("signin"),
+              QString("identity")}) {
             QCOMPARE(ids(chooseAccounts(one, command, QString(), oneRoots)), QStringList{"account1"});
             QCOMPARE(ids(chooseAccounts(none, command, QString(), noneRoots)), QStringList{QString()});
             choice = chooseAccounts(two, command, QString(), twoRoots);
@@ -11663,7 +16804,8 @@ esac
         QString text = accounts(h, {}, &code);
         QCOMPARE(code, 0);
         QVERIFY2(text.contains("mode: legacy\n"), qPrintable(text));
-        QVERIFY2(text.contains("account1  Drive  " + dir.filePath("Drive") + "\n"), qPrintable(text));
+        QVERIFY2(text.contains("account1  Drive  " + dir.filePath("Drive") + "  identity not read yet\n"),
+                 qPrintable(text));
         QVERIFY2(text.contains("move: ready\n"), qPrintable(text));
         QVERIFY(changingCalls(dir.path()).isEmpty());
 
@@ -11693,8 +16835,10 @@ esac
         text = accounts(h, {}, &code);
         QCOMPARE(code, 0);
         QVERIFY2(text.contains("mode: accounts\n"), qPrintable(text));
-        QVERIFY2(text.contains("account1  Drive  " + dir.filePath("Drive") + "\n"), qPrintable(text));
-        QVERIFY2(text.contains("account2  Drive2  " + dir.filePath("Drive2") + "\n"), qPrintable(text));
+        QVERIFY2(text.contains("account1  Drive  " + dir.filePath("Drive") + "  identity not read yet\n"),
+                 qPrintable(text));
+        QVERIFY2(text.contains("account2  Drive2  " + dir.filePath("Drive2") + "  identity not read yet\n"),
+                 qPrintable(text));
         QVERIFY2(!text.contains("move:"), qPrintable(text));
         QCOMPARE(accounts(h, {"--bogus"}, &code).contains("usage"), true);
         QCOMPARE(code, 1);
@@ -12150,6 +17294,85 @@ esac
         // And it can be set up again.
         const CommandResult again = setupThroughMain(s);
         QVERIFY2(again.code == 0, qPrintable(again.out + again.err));
+    }
+
+    // A sign in again while a first setup waits writes the account's record
+    // and may hold it. Cancelling before the base undoes the setup, and the
+    // identity goes with it (review fix 4): a hold left in the state folder
+    // the next setup reuses would refuse that setup, with nothing in the
+    // window to lift it. A sign-in still under way refuses the cancel,
+    // touching nothing, since it settles its hold on the account afterwards.
+    void cancelledSetupRemovesTheIdentity()
+    {
+        QTemporaryDir dir;
+        const AccountSetup s = makeAccountSetup(dir.path());
+        const CommandResult r = setupThroughMain(s);
+        QVERIFY2(r.code == 0, qPrintable(r.out + r.err));
+        const BackendPaths account = resolveAccounts(s.roots).accounts.value(0);
+        QCOMPARE(account.id, QString("account1"));
+        QCOMPARE(account.accountRecord, s.roots.configRoot + "/accounts/account1/account.json");
+        AccountRecord record;
+        record.remote = "drive-sync";
+        record.madeByDriveSync = true;
+        record.client = "shipped";
+        record.driveRootId = "0AMadeUpRootId12345";
+        const QStringList identityFiles{account.accountRecord, identityHoldPath(account.appState),
+                                        identityReadPath(account.appState), account.appState + "/notify-hold.json"};
+        const auto writeIdentity = [&](const IdentityHold &hold) {
+            QString error;
+            const AccountWriteLock lock(account);
+            return lock.refusal().isEmpty() && !lock.stale() && writeAccountRecord(account.accountRecord, record, &error)
+                   && writeIdentityHold(account.appState, hold, &error)
+                   && write(identityReadPath(account.appState), "{\"version\": 1}\n")
+                   && write(account.appState + "/notify-hold.json", "{}\n");
+        };
+        QVERIFY(moveFix(account.appState, "confirm"));
+        FixSetup fix;
+        fix.paths = account;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+
+        // Held, with no sign-in under way: the setup and its identity go.
+        QVERIFY(writeIdentity(identityHold("unchecked", now.addSecs(-60), "rclone did not answer within 40 s")));
+        QCOMPARE(fixCommand(fix, {"--cancel"}), QString());
+        for (const QString &file : identityFiles)
+            QVERIFY2(!QFileInfo::exists(file), qPrintable(file));
+        QVERIFY(resolveAccounts(s.roots).accounts.isEmpty());
+        QVERIFY(!QFileInfo::exists(s.roots.configRoot + "/accounts/account1"));
+        QVERIFY(!fixPresent(account.appState));
+        QVERIFY(QFileInfo::exists(account.appState));  // the state folder stays, as since step 4a
+
+        // The next setup is not refused by a hold, and leaves none.
+        const CommandResult again = setupThroughMain(s);
+        QVERIFY2(again.code == 0, qPrintable(again.out + again.err));
+        QVERIFY(fixPresent(account.appState));
+        QVERIFY(!QFileInfo::exists(identityHoldPath(account.appState)));
+        QCOMPARE(resolveAccounts(s.roots).accounts.value(0).appState, account.appState);
+
+        // The sign-in still runs (its pid is drive-sync signin): refused,
+        // the timers left on and every file as it was.
+        QVERIFY(moveFix(account.appState, "confirm"));
+        QVERIFY(fakeSignInProcess(account.proc, 4242));
+        QVERIFY(writeIdentity(identityHold("pending", now.addSecs(-60), QString(), 4242)));
+        const QStringList kept = identityFiles + QStringList{account.config, fixStatePath(account.appState)};
+        QMap<QString, QByteArray> before;
+        for (const QString &file : kept)
+            before.insert(file, readBytes(file));
+        const qsizetype disables = calls(dir.path()).join('\n').count("disable --now");
+        QCOMPARE(fixCommand(fix, {"--cancel"}),
+                 QString("a sign-in of this account is under way; cancel the fix when it ends"));
+        for (const QString &file : kept)
+            QVERIFY2(QFileInfo::exists(file) && readBytes(file) == before.value(file), qPrintable(file));
+        QCOMPARE(resolveAccounts(s.roots).accounts.size(), 1);
+        QCOMPARE(calls(dir.path()).join('\n').count("disable --now"), disables);
+
+        // Once that sign-in is gone its pending hold reads as unchecked, and
+        // goes the same way.
+        QVERIFY(QDir(account.proc + "/4242").removeRecursively());
+        QCOMPARE(fixCommand(fix, {"--cancel"}), QString());
+        for (const QString &file : identityFiles)
+            QVERIFY2(!QFileInfo::exists(file), qPrintable(file));
+        QVERIFY(resolveAccounts(s.roots).accounts.isEmpty());
+        QCOMPARE(setupThroughMain(s).code, 0);
     }
 
     void setupRefusedWithAnAccount()
