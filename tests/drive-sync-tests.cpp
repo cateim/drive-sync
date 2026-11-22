@@ -12018,7 +12018,7 @@ private slots:
         QVERIFY(!QFileInfo::exists(h.roots.configRoot + "/accounts"));
         QVERIFY(rcloneCalls(dir.path()).isEmpty());
         QVERIFY(usageText().contains("drive-sync signin --new --own-client [--json]    (the client on stdin)\n"));
-        QVERIFY(usageText().contains("drive-sync signin --abandon --account <id> [--json]\n"));
+        QVERIFY(usageText().contains("drive-sync signin --account <id> --abandon [--json]\n"));
         QVERIFY(usageText().contains("Every command but setup, takeover, watchdog, accounts and signin --new takes "
                                      "--account <id>"));
     }
@@ -12099,7 +12099,7 @@ private slots:
         QCOMPARE(readBytes(h.rcloneConf), ownClientConf());
     }
 
-    // signin --abandon --account <id> removes an unfinished add, by the
+    // signin --account <id> --abandon removes an unfinished add, by the
     // paths the resolver computes, and nothing else: an account with a
     // config.json is refused with every file kept, a record that names
     // rclone's shared file leaves that file alone, a sign-in still under way

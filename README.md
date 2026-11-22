@@ -496,7 +496,7 @@ drive-sync resume           # end the pause and start a run
 drive-sync signin           # sign in to Google in the browser (first setup, or again)
 drive-sync signin --abandon # remove a drive-sync remote whose sign-in never finished
 drive-sync signin --new --own-client < client_secret.json   # the first account, with your own Google client (below)
-drive-sync signin --abandon --account <id>   # remove what a signin --new left that was never set up
+drive-sync signin --account <id> --abandon   # remove what a signin --new left that was never set up
 drive-sync identity         # check a held account again; with no hold, only what is stored
 drive-sync setup --folder <path> [--skip <cloud folder>]... [--filters <file>|-]   # first setup, after signin; --filters imports an earlier sync's rules
 drive-sync settings         # the settings; with one change: --interval N | --max-delete N |
@@ -609,7 +609,7 @@ reads and stores which Google account the sign-in belongs to.
 drive-sync not yet moved to `account1`. A sign-in that fails, is cancelled
 or is stopped removes what it made. One that worked leaves an account that
 is not set up yet (no folder, no config, no timer), which
-`drive-sync signin --abandon --account account1` removes. Until the window
+`drive-sync signin --account account1 --abandon` removes. Until the window
 can set such an account up, remove it before you run first setup: the
 window still offers setup, which signs in with the compiled-in client and
 would leave an account that mixes the two.

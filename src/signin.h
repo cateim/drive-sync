@@ -93,7 +93,7 @@ struct SignInTools {
 // (the listing is the token's check) and stored. Any failure, a SIGTERM
 // included, removes the unfinished add by the paths the resolver computes,
 // never one a record names, and never touches rclone's shared file.
-// "drive-sync signin --abandon --account <id>" removes an unfinished add of
+// "drive-sync signin --account <id> --abandon" removes an unfinished add of
 // that id, and refuses one that has a config.json.
 int runSignInCommand(const QStringList &arguments, const BackendPaths &paths, const SignInTools &tools, QTextStream &out,
                      QTextStream &err);

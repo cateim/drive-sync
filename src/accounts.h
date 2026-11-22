@@ -181,7 +181,7 @@ bool takeAccountOption(QStringList *arguments, QString *id);
 // - setup, takeover, watchdog and accounts take no --account;
 // - signin --new (arguments, the command's own, say so) takes no --account
 //   and always gets noAccountPaths(): it makes an account the resolver does
-//   not list yet; signin --abandon --account <id> takes an unfinished add of
+//   not list yet; signin --account <id> --abandon takes an unfinished add of
 //   that id (newAccountPaths), and refuses an account with a config.json.
 // With no account at all, a command that acts on one gets noAccountPaths().
 struct AccountChoice {
@@ -201,7 +201,7 @@ QString accountRcloneConfigPath(const QString &configRoot, const QString &id);
 
 // An unfinished add: accounts/<id>/account.json that reads and says
 // DriveSync made it, with no config.json beside it. "signin --new" removes
-// and makes one again, never reuses it; "signin --abandon --account <id>"
+// and makes one again, never reuses it; "signin --account <id> --abandon"
 // removes it.
 bool isUnfinishedAdd(const AccountRoots &roots, const QString &id);
 

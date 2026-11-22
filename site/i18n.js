@@ -143,7 +143,7 @@ const PT = {
           Apague o token do seu computador com <code>rclone config delete</code> seguido do nome
           do remote do Drive. Numa conta em que você entrou com o seu próprio cliente Google, apague
           o <code>~/.config/drive-sync/accounts/&lt;conta&gt;/rclone.conf</code> dela, ou rode
-          <code>drive-sync signin --abandon --account &lt;conta&gt;</code> se ela nunca foi
+          <code>drive-sync signin --account &lt;conta&gt; --abandon</code> se ela nunca foi
           configurada; você também pode apagar esse cliente, ou o projeto dele, no Google Cloud.`,
   "privacy.control3": `
           Desinstale o app com <code>sudo pacman -R drive-sync</code>, e apague as pastas listadas

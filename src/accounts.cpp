@@ -310,7 +310,7 @@ AccountChoice chooseAccounts(const AccountSet &set, const QString &command, cons
         choice.targets = {noAccountPaths(roots)};
         return choice;
     }
-    // signin --abandon --account <id> removes an unfinished add, which the
+    // signin --account <id> --abandon removes an unfinished add, which the
     // resolver does not list, and never touches an account with a config.
     if (command == "signin" && arguments.contains("--abandon") && !id.isEmpty()) {
         for (const BackendPaths &account : set.accounts)

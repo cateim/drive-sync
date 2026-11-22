@@ -100,7 +100,7 @@ src/legacymigration.{h,cpp}  moves the SyncWatch and drivesync folders to the dr
 src/notifier.{h,cpp}    notify (ExecStopPost) and watchdog: the port of drive-sync-aviso; the watchdog also checks a held account again and cards the hold (watchHold, <appState>/notify-hold.json)
 src/takeover.{h,cpp}    detect, apply with rollback, undo; `drive-sync takeover`; checkPackagedUnits and foreignDropIns (packaged units and template instances, by Id); findOldDriveSync (an old drive-sync next to accounts)
 src/oauthclient.{h,cpp}  shippedOAuthClient(): the Google client, compiled in only from the git-ignored src/oauthclient.local.h (template: src/oauthclient.local.h.example)
-src/signin.{h,cpp}      `drive-sync signin [--abandon]`: rclone's browser flow creates the drive-sync remote, or refreshes the config's remote; in accounts mode with the identity check (signInAgainChecked); `signin --new --own-client` (signInNew, the first account with the user's own client) and `signin --abandon --account <id>` (an unfinished add)
+src/signin.{h,cpp}      `drive-sync signin [--abandon]`: rclone's browser flow creates the drive-sync remote, or refreshes the config's remote; in accounts mode with the identity check (signInAgainChecked); `signin --new --own-client` (signInNew, the first account with the user's own client) and `signin --account <id> --abandon` (an unfinished add)
 src/ownclient.{h,cpp}   the user's own Google client: parseOwnClient (stdin, the two fields or Google's file, checked strictly, 64 KiB at most), writeOwnClientConfig (the account's rclone.conf, 0600 from its first byte), makePrivateFolder (0700)
 src/signin-page.{html,qrc}  the page rclone shows after Google (a Go html/template with @MARKER@ text slots), compiled in with the logo; signInPage() fills it
 src/firstsetup.{h,cpp}  `drive-sync setup --folder`: refusals, default filters, the new user's config, startFix, then the timers
@@ -164,7 +164,7 @@ drive-sync open --account account2   # the window on that account (an id not lis
 build/drive-sync takeover --check              # read-only: what a takeover would move, or what blocks it
 drive-sync accounts [--json]                   # read-only: mode, accounts, and whether the move to account1 can go (installed binary only; --migrate moves)
 drive-sync signin --new --own-client --json < client_secret.json   # the first account with the user's own client (stdin: Google's file or {"clientId", "clientSecret"}); only in a scratch HOME before 5.4
-drive-sync signin --abandon --account account1  # removes the unfinished add signin --new left (account.json, its rclone.conf), never an account with a config.json
+drive-sync signin --account account1 --abandon  # removes the unfinished add signin --new left (account.json, its rclone.conf), never an account with a config.json
 drive-sync identity [--account <id>] [--json]  # a held account checked again (rclone, then the hold lifted or kept); with no hold, only what is stored (installed binary only)
 bin/harness --scenario setup-offer --keys o --out build/shot.png   # first setup; also setup-signing-in, setup-folder, signin-needed
 bin/harness --managed --keys ",w^2w>w" --out build/shot.png   # Settings, Cloud folders page; ^3 Filters, ~X types an X
@@ -1045,7 +1045,7 @@ account it shows (`Backend.accountId`) right after the command word.
   `settings`, `folders`, `signin` and `identity` act on the only one;
   `signin --new` takes no `--account` and always gets `noAccountPaths`
   (`chooseAccounts` reads the command's arguments for it), and `signin
-  --abandon --account <id>` gets an unfinished add's paths and refuses a
+  --account <id> --abandon` gets an unfinished add's paths and refuses a
   listed account, legacy mode's included. What
   the units call (`run-condition`, `run`, `notify`, `fix-run`) takes no
   `--account` in legacy mode and needs one in accounts mode, the mode checked before the

@@ -725,7 +725,7 @@ QString signInNew(const BackendPaths &paths, const SignInTools &tools, const QSt
     return QString();
 }
 
-// signin --abandon --account <id> on an unfinished add: its two files go,
+// signin --account <id> --abandon on an unfinished add: its two files go,
 // by the paths the resolver computes, and its config folder when empty.
 // Refused while a signin --new of it runs (its identity.lock), and when a
 // config.json is there after all.
@@ -852,7 +852,7 @@ int runSignInCommand(const QStringList &arguments, const BackendPaths &paths, co
     if (newAccount && !ownClient)
         return answer(json, kNeedsOwnClient, {}, out, err);
     if (abandoning) {
-        // --abandon --account <id> names an unfinished add (chooseAccounts
+        // --account <id> --abandon names an unfinished add (chooseAccounts
         // gives its paths, which have no config yet).
         if (paths.accountsMode && !paths.id.isEmpty() && !QFileInfo::exists(paths.config))
             return answer(json, abandonUnfinishedAdd(paths), {}, out, err);

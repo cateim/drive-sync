@@ -279,7 +279,7 @@ QString usageText() {
            "       drive-sync resume [--json]\n"
            "       drive-sync signin [--abandon] [--json]\n"
            "       drive-sync signin --new --own-client [--json]    (the client on stdin)\n"
-           "       drive-sync signin --abandon --account <id> [--json]\n"
+           "       drive-sync signin --account <id> --abandon [--json]\n"
            "       drive-sync setup --folder <path> [--skip <cloud folder>]... [--json]\n"
            "       drive-sync folders [--remote <remote:>] [--json] [[--] <cloud folder>]\n"
            "       drive-sync settings [--interval N | --max-delete N | --folder <path> | --filters <file> |\n"
