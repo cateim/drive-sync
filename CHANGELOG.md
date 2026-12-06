@@ -87,6 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 🐛 Fixed
 
+- The bar's folder action (middle click, `O` and the panel button) opens the folder in the default file manager through `xdg-open`, as the window already did: it called `nautilus` by name and failed with "Command not found" after Omarchy 4.6 replaced Nautilus with Folio.
 - A resync no longer shows as "No changes": rclone writes no change summary in a resync, so its copies are now counted from its "Copied" lines, each way.
 - After a fix ends, the window and the bar no longer say the last run was skipped: a tick the fix held back stayed the headline until the next tick, up to 15 minutes, although the fix's own final run had synced after it.
 - The shortcuts card no longer runs off the top and bottom of a short window: it scrolls (also with the arrows and `J` `K`) when it is taller than the window.

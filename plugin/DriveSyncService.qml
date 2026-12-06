@@ -120,10 +120,11 @@ Item {
   }
 
   // The account's own folder, as the app printed it; ~/Drive only when no
-  // account is known at all.
+  // account is known at all. xdg-open hands it to the default file manager
+  // (inode/directory in mimeapps.list), as the app's own fallback does.
   function openFolder(folder) {
     var target = Model.folderToOpen(root.all, folder, root.home)
-    if (target !== "") Quickshell.execDetached(["uwsm-app", "--", "nautilus", target])
+    if (target !== "") Quickshell.execDetached(["uwsm-app", "--", "xdg-open", target])
   }
 
   Timer {

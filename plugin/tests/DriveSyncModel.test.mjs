@@ -706,6 +706,11 @@ test("the folder action uses the account's folder", () => {
   const qml = readFileSync(new URL("../DriveSyncService.qml", import.meta.url), "utf8")
   assert.doesNotMatch(qml, /"\/Drive"/)
   assert.doesNotMatch(qml, /drivePath/)
+  // The folder opens in the user's default file manager (xdg-open follows the
+  // inode/directory default), never a named one: Omarchy 4.6 dropped Nautilus
+  // for Folio and the middle click failed with "Command not found".
+  assert.match(qml, /execDetached\(\["uwsm-app", "--", "xdg-open", target\]\)/)
+  assert.doesNotMatch(qml, /nautilus|folio/i)
   const panel = readFileSync(new URL("../DriveSync.qml", import.meta.url), "utf8")
   // The middle click and O open the shown account's folder.
   assert.match(panel, /Qt\.MiddleButton\) sync\.openFolder\(root\.status\.folder\)/)
