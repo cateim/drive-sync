@@ -61,6 +61,8 @@ at `drive-sync.selflabs.org` since 2026-11-20); what was named after it followed
 `action.open` i18n key. `drivesync` stays only where it names the app's old
 name (the legacy migration, the plugin swap, `takeoverLockHeld` and their tests).
 
+System map (components, data flows, boundaries): see [ARCHITECTURE.md](./ARCHITECTURE.md).
+
 ## Stack
 
 - C++17, Qt 6 (core, gui, qml, quick, quickcontrols2, dbus), qmake.
