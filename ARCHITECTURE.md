@@ -43,14 +43,14 @@ subcommand; the window and the bar start it as a child process.
 - **Where:** `src/accounts.{h,cpp}`, `src/accountmove.{h,cpp}`, `src/accountrecord.{h,cpp}`, `src/accountlist.{h,cpp}`; `BackendPaths` is declared in `src/backend.h`.
 - **Key names:** `resolveAccounts`, `AccountRoots`, `AccountSet`, `readAccountLayout`, `accountUnits`, `windowAccounts`, `moveToAccounts`, `plannedMoves`, `moveBlocker`, `migrationJournalPath`, `ensureAccountRecord`, `classifyRemote`, `AccountWriteLock`.
 - **Talks to:** the filesystem under `~/.config/drive-sync` and `~/.local/state/drive-sync-app`; `systemctl --user` for the units.
-- **Details:** `CLAUDE.md` > "How the state is decided".
+- **Details:** `.claude/rules/accounts.md`, `.claude/rules/accounts-move.md`, `.claude/rules/locks.md`.
 
 ### State engine
 - **What:** parses the rclone log into runs and decides the headline, its tone and the `status --json` contract (version 2 for one account, version 3 with `--all`).
 - **Where:** `src/synclog.{h,cpp}`, `src/snapshot.{h,cpp}`, `src/backend.{h,cpp}`, `src/statuscommand.{h,cpp}`, `src/conflictcache.{h,cpp}`, `src/listingdiff.{h,cpp}`.
 - **Key names:** `SyncLog::parse`, `SyncRun`, `buildSnapshot`, `SnapshotSources`, `snapshotToJson`, `accountToJson`, `toneFor`, `systemdShowArguments`, `listTimersArguments`, `Backend::summarize`, `runStatusCommand`.
 - **Talks to:** the log file (`QFileSystemWatcher` in `Backend`), `systemctl show`, `find` for conflict copies (cached in `conflicts.json`).
-- **Details:** `CLAUDE.md` > "How the state is decided".
+- **Details:** `.claude/rules/state.md`.
 
 ### Run path
 - **What:** what the units execute: the run condition (pause, fix or move under way, machine check), the run itself (filters check, then exec of rclone), and sync, pause and resume.
@@ -175,4 +175,5 @@ site/           GitHub Pages project page
 assets/         icons and README images
 ```
 
-The per-file list is in `CLAUDE.md` > "Structure".
+The per-file list is in `.claude/rules/structure.md`; the working rules of each
+piece are in `.claude/rules/`, indexed in `CLAUDE.md` > "Working rules per piece".
